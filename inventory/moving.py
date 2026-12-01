@@ -62,7 +62,24 @@ def audit(r, entity, obj, action, before, after):
     )
 
 
+def designation(value):
+    if value not in ("moving", "storage"):
+        raise Problem("Choose moving or long-term storage")
+    return value
+
+
 def apply_box(c, p):
+    if "random_name" in p and p["random_name"] != c.random_name:
+        raise Problem("The random name stays with this box")
+    if "title" in p or (
+        "name" in p and (c._state.adding or p["name"] != (c.title or c.random_name))
+    ):
+        title = text(p.get("title", p.get("name")), 160)
+        if len(title.splitlines()) > 1:
+            raise Problem("Use a single line for the box title")
+        c.title = title
+    if "designation" in p:
+        c.designation = designation(p["designation"])
     for field, limit in [
         ("destination", 160),
         ("description", 10000),
@@ -91,8 +108,9 @@ def apply_box(c, p):
             if p["physical_location_id"]
             else None
         )
-        c.parent = None
-        c.location = ""
+        if c.physical_location_id:
+            c.parent = None
+            c.location = ""
     if "parent_id" in p:
         parent = Container.objects.get(pk=p["parent_id"]) if p["parent_id"] else None
         if parent and any(x.pk == c.pk for x in ancestry(parent)):
@@ -342,11 +360,18 @@ def tags(r, token=None):
 @api
 def manifest(r):
     rows = []
-    for c in Container.objects.order_by("code"):
+    boxes = Container.objects.order_by("code")
+    if r.GET.get("designation"):
+        boxes = boxes.filter(designation=designation(r.GET["designation"]))
+    for c in boxes:
         rows.append(
             {
                 "code": c.code,
-                "name": c.name,
+                "name": c.title or c.random_name,
+                "random_name": c.random_name,
+                "title": c.title,
+                "category": c.category,
+                "designation": c.designation,
                 "location": whereabouts(c),
                 "destination": c.destination,
                 "state": c.packing_state,
@@ -365,6 +390,10 @@ def manifest(r):
             fieldnames=[
                 "code",
                 "name",
+                "random_name",
+                "title",
+                "category",
+                "designation",
                 "location",
                 "destination",
                 "state",

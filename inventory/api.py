@@ -13,6 +13,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import IntegrityError, OperationalError, transaction
+from django.db.models import Count, Q
 from django.http import FileResponse, HttpResponse, JsonResponse
 from django.http.response import HttpResponseBase
 from django.middleware.csrf import CsrfViewMiddleware, get_token
@@ -169,10 +170,17 @@ def photo(value):
 
 
 def cdata(c):
+    count = getattr(c, "item_count", None)
+    if count is None:
+        count = c.item_set.filter(status="stored").count()
     return {
         "id": str(c.id),
         "code": c.code,
-        "name": c.name,
+        "name": c.title or c.random_name,
+        "random_name": c.random_name,
+        "title": c.title,
+        "designation": c.designation,
+        "item_count": count,
         "location": c.location,
         "photo": c.photo,
         "revision": c.revision,
@@ -262,7 +270,14 @@ def me(r):
 @api
 def containers(r):
     if r.method == "GET":
-        return {"containers": [cdata(c) for c in Container.objects.order_by("code")]}
+        from .moving import designation
+
+        rows = Container.objects.annotate(
+            item_count=Count("item", filter=Q(item__status="stored"))
+        ).order_by("code")
+        if r.GET.get("designation"):
+            rows = rows.filter(designation=designation(r.GET["designation"]))
+        return {"containers": [cdata(c) for c in rows]}
     if r.method != "POST":
         raise Problem("Method not allowed", 405)
     p = r.payload
@@ -278,7 +293,7 @@ def containers(r):
     from .box_names import NameAllocator
 
     out = []
-    allocator = NameAllocator([text(p.get("name", ""), 160)])
+    allocator = NameAllocator()
     for n in range(count):
         name = code
         if n and code:
@@ -302,9 +317,8 @@ def container_detail(r, pk):
     p = r.payload
     revision(c, p)
     before = cdata(c)
-    for f in ("name", "location"):
-        if f in p:
-            setattr(c, f, text(p[f], 300 if f == "location" else 160))
+    if "location" in p:
+        c.location = text(p["location"], 300)
     if p.get("photo"):
         c.photo = photo(p["photo"])
     from .moving import apply_box
@@ -327,19 +341,31 @@ def items(r):
         )
         if r.GET.get("container"):
             rows = rows.filter(container_id=r.GET["container"])
+        if r.GET.get("designation"):
+            from .moving import designation
+
+            rows = rows.filter(container__designation=designation(r.GET["designation"]))
+        if not query:
+            return {"items": [idata(i) for i in rows]}
+        terms = query.split()
+        box_text = {}
         result = []
-        for i in rows:
+        for i in rows.select_related("container"):
+            if i.container_id and i.container_id not in box_text:
+                box_text[i.container_id] = json.dumps(
+                    cdata(i.container), ensure_ascii=False
+                )
+
             hay = " ".join(
                 [
                     i.title,
                     i.original,
                     i.aliases,
                     json.dumps(i.metadata),
-                    json.dumps(cdata(i.container)) if i.container else "",
+                    box_text.get(i.container_id, ""),
                 ]
             ).casefold()
-            terms = query.split()
-            if not terms or all(
+            if all(
                 t in hay
                 or any(SequenceMatcher(None, t, w).ratio() >= 0.8 for w in hay.split())
                 for t in terms
@@ -522,6 +548,14 @@ def undo(r, pk):
             )
         obj.status = "removed"
     else:
+        # A pre-migration event has one display name and no separate title.
+        if e.entity == "container" and "name" in e.before and "title" not in e.before:
+            previous = e.before["name"]
+            obj.title = (
+                ""
+                if previous == obj.random_name
+                else " ".join(previous.splitlines()).strip()
+            )
         for f, v in e.before.items():
             if f not in (
                 "id",
@@ -530,6 +564,10 @@ def undo(r, pk):
                 "suggestions",
                 "effective_location",
                 "tag_codes",
+                "name",
+                "random_name",
+                "code",
+                "item_count",
             ):
                 setattr(obj, f, v)
     obj.revision += 1
@@ -566,7 +604,7 @@ def label(r, code):
 def export(r):
     owner(r)
     return {
-        "version": 3,
+        "version": 4,
         "box_batches": list(
             __import__(
                 "inventory.models", fromlist=["BoxBatch"]
@@ -602,7 +640,9 @@ def export(r):
                 "inventory.models", fromlist=["TagBatch"]
             ).TagBatch.objects.values()
         ),
-        "containers": [cdata(c) for c in Container.objects.all()],
+        "containers": [
+            {**cdata(c), "legacy_name": c.name} for c in Container.objects.all()
+        ],
         "items": [idata(i) for i in Item.objects.all()],
         "events": list(
             Event.objects.values(

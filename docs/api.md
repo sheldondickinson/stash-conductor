@@ -9,8 +9,8 @@ Every POST uses `Content-Type: application/json` and an `Idempotency-Key` of 16�
 | Method/path | Purpose |
 |---|---|
 | GET `/api/me` | User, role, namespace and CSRF token |
-| GET/POST `/api/containers` | List / create; `code`, optional `name`, `location`, `count` (batch 1–50), photo |
-| GET/POST `/api/containers/{uuid}` | Read / change name, photo or physical location with revision |
+| GET/POST `/api/containers` | List or create boxes with optional `code`, `title`, `designation`, `location`, `count` (1–50) and photo |
+| GET/POST `/api/containers/{uuid}` | Read or update title, category, designation, photo or location with revision |
 | GET `/api/items?q=...&container=UUID` | Search descriptions, original words, aliases and confirmed metadata |
 | POST `/api/items` | Capture: `container_id`, `title` or `photo`, optional `quantity` and `unit` |
 | GET `/api/items/{uuid}` | Record and actor-attributed before/after history |
@@ -62,8 +62,12 @@ Station credentials are separate from household API tokens. POST `/api/station/{
 
 ## Paper box batches
 
-`GET /api/box-preview?count=12` returns unreserved names, codes and page count. `POST /api/box-batches` accepts `request_id` (UUID), `count` (1 to 240), optional `name`, `physical_location_id`, `destination`, `proposed_names` and `name_overrides` keyed by zero based position. Use the same UUID as Idempotency-Key and retain the identical payload for retry. The response contains committed boxes and batch ID. Codes are allocated by the server.
+`GET /api/box-preview?count=12` returns proposed random names, codes and the default page count at three labels per box. `POST /api/box-batches` accepts `request_id` (UUID), `count` (1 to 240), optional batch `name`, `physical_location_id`, `destination`, `designation`, `proposed_names` and `titles` keyed by zero-based position. Saved requests using `name_overrides` are also accepted as titles. Use the same UUID as Idempotency-Key and retain the identical payload for retry. The response contains committed boxes and batch ID. Codes are allocated by the server.
 
-`GET /api/box-batches?q=...` lists up to 100 matching batches; `GET /api/box-batches/<uuid>` returns saved membership and current names. `GET /api/box-batches/<uuid>/labels.pdf` downloads pairs without creating records. `GET /api/box-labels.pdf?codes=B001,B002` prints selected existing boxes only, maximum 240. PDF failures return 503 with retry guidance and leave creation committed. All endpoints use existing household authentication.
+`GET /api/box-batches?q=...` lists up to 100 matching batches; `GET /api/box-batches/<uuid>` returns saved membership and current names. `GET /api/box-batches/<uuid>/labels.pdf` downloads labels without creating records. `GET /api/box-labels.pdf?codes=B001,B002` prints selected existing boxes only, maximum 240. PDF failures return 503 with retry guidance and leave creation committed. All endpoints use existing household authentication.
 
-`POST /api/name-unnamed-boxes` accepts `boxes: [{id, revision}]` and names only currently unnamed selections atomically. Ordinary `POST /api/containers` and tag `create_box` share the server name and code allocator when fields are blank. Explicit names and valid unused manual codes remain supported. Inventory JSON version 3 adds box batches, membership and allocation metadata. Backups include these database tables automatically.
+Ordinary, bulk and tag-based creation share the same allocator. A server-assigned `random_name` stays with the permanent box UUID and code. An optional `title` accepts up to 160 characters on one line. Older clients can continue to send `name` as a title or read it as the title or random name. The title, category and other details can be changed independently with a revision-checked POST. The `name-unnamed-boxes` endpoint is retained for recovery of incomplete legacy records.
+
+The `designation` is either `moving` (default) or `storage`. Pass `?designation=storage` or `?designation=moving` to the containers, items and moving-manifest read endpoints. A box's `item_count` counts its current stored inventory records, including records of unknown quantity. Taking, moving or removing an item updates the count. A missing item keeps its last association and history and contributes zero to the packed count.
+
+Inventory JSON version 4 includes the separate box fields plus the exact legacy name. The migration recognises existing catalogue names, including allocated numbered names, and retains them on labels. A custom name becomes the title, and a previous catalogue name recorded at creation is reused when available. New names are assigned to the remaining boxes. The original description, batch membership, NFC assignment, movement history and printed QR destination are retained. Existing boxes start with a moving designation. A packing state such as “stored” describes physical progress and can apply to either designation.

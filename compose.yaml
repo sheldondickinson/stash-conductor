@@ -1,7 +1,7 @@
 services:
   stash:
     build: .
-    image: stash-conductor:0.2.0
+    image: stash-conductor:0.4.0
     restart: unless-stopped
     env_file: .env
     ports:
@@ -21,7 +21,7 @@ services:
       timeout: 10s
       retries: 3
   print-worker:
-    image: stash-conductor:0.2.0
+    image: stash-conductor:0.4.0
     restart: unless-stopped
     env_file: .env
     command: [python, manage.py, print_worker]

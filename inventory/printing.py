@@ -5,8 +5,10 @@ import io
 import json
 import subprocess
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import qrcode
 from django.conf import settings
@@ -26,6 +28,7 @@ CUTS = ("single-full", "single-half", "batch-half")
 def definition(ref, title=False):
     if ref == "test":
         return {
+            "ref": ref,
             "code": "TEST",
             "title": "Stash test label",
             "url": settings.ORIGIN + "/",
@@ -36,8 +39,10 @@ def definition(ref, title=False):
         if t.state != "active":
             raise Problem("Retired or lost tags cannot be printed")
         return {
+            "ref": ref,
             "code": t.code,
-            "title": t.container.name if t.container else "",
+            "random_name": t.container.random_name if t.container else "",
+            "title": t.container.title if t.container else "",
             "box_code": t.container.code if t.container else "",
             "url": tdata(t)["url"],
         }
@@ -80,29 +85,31 @@ def label_image(label, tape=24):
         )
 
     x = pic.width + 8
-    size = 36
-    while size > 12 and draw.textlength(label["code"], font=font(size)) > width - x - 4:
-        size -= 1
-    draw.text((x, 9), label["code"], font=font(size), fill=0)
-    title = " ".join(label.get("title", "").split())
-    title_size = 28
-    while (
-        title_size > 16
-        and draw.textlength(title, font=font(title_size)) > width - x - 4
-    ):
-        title_size -= 1
-    if draw.textlength(title, font=font(title_size)) > width - x - 4:
-        while (
-            title
-            and draw.textlength(title + "…", font=font(title_size)) > width - x - 4
-        ):
-            title = title[:-1]
-        title += "…"
+
+    def line(value, y, size, minimum):
+        value = " ".join(value.split())
+        room = width - x - 4
+        while size > minimum and draw.textlength(value, font=font(size)) > room:
+            size -= 1
+        face = font(size)
+        if draw.textlength(value, font=face) > room:
+            while value and draw.textlength(value + "…", font=face) > room:
+                value = value[:-1]
+            value += "…"
+        draw.text((x, y), value, font=face, fill=0, anchor="lt")
+
+    name = label.get("random_name", "")
+    title = label.get("title", "")
+    # Snapshots created before boxes had titles stored the display name in title.
+    if "random_name" not in label:
+        name, title = title, ""
+    line(name or label["code"], 7, 32, 18)
     if title:
-        draw.text((x, 55), title, font=font(title_size), fill=0)
-    footer = label.get("box_code", "")
-    footer = footer + " · Stash" if footer else "Stash Conductor"
-    draw.text((x, h - 20), footer, font=font(13), fill=0)
+        line(title, h // 2 - 9, 24, 16)
+    code = label["code"]
+    if label.get("box_code"):
+        code += " · " + label["box_code"]
+    line(code if name or title else "Stash Conductor", h - 26, 19, 13)
     # Remove unused trailing tape without scaling the text or QR. Keep the
     # complete QR square, including its four module quiet zone, and a small
     # clear edge after the rightmost printed text. Preview, export and queued
@@ -128,12 +135,12 @@ def printer_lock():
         except BlockingIOError:
             raise Problem("Printer is busy. Try again shortly.", 409)
         try:
-            yield
+            yield f.fileno()
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def bridge(request):
+def bridge(request, *, lock_fd=None):
     executable = settings.PRINT_BRIDGE
     if not executable or not Path(executable).is_file():
         return {"state": "failed", "detail": "Print bridge is not installed"}
@@ -148,7 +155,8 @@ def bridge(request):
             input=json.dumps(request),
             text=True,
             capture_output=True,
-            timeout=100,
+            pass_fds=(lock_fd,) if lock_fd is not None else (),
+            timeout=40 + 12 * len(request.get("images", [])),
             check=False,
         )
         result = json.loads(result.stdout)
@@ -180,6 +188,8 @@ def pdata(p):
         "last_check": p.last_check.isoformat() if p.last_check else None,
         "print_height_mm": round(HEIGHTS[p.tape_mm] * 25.4 / 180, 2),
         "dpi": 180,
+        "cleanup_time": "04:00",
+        "cleanup_zone": settings.PRINT_TIME_ZONE,
     }
 
 
@@ -192,8 +202,8 @@ def printer(r):
         raise Problem("POST required", 405)
     data = r.payload
     if data.get("action") == "check":
-        with printer_lock():
-            p.status = bridge({"action": "status"})
+        with printer_lock() as lock_fd:
+            p.status = bridge({"action": "status"}, lock_fd=lock_fd)
         p.last_check = timezone.now()
         p.save(update_fields=["status", "last_check"])
         return pdata(p)
@@ -216,7 +226,6 @@ def jdata(j):
         "finishing": j.finishing,
         "state": j.state,
         "detail": j.detail,
-        "result": j.result,
         "created": j.created.isoformat(),
     }
 
@@ -230,7 +239,12 @@ def enqueue(actor, labels, key, tape=None, finishing=None):
     finishing = finishing or p.finishing
     if len(labels) > 50 or not labels:
         raise Problem("Choose 1 to 50 labels")
-    if PrintJob.objects.filter(state__in=["queued", "sending", "held"]).count() >= 100:
+    if (
+        PrintJob.objects.filter(
+            archived=False, state__in=["queued", "sending", "held"]
+        ).count()
+        >= 100
+    ):
         raise Problem("Print queue is full")
     for x in labels:
         label_image(x, tape)
@@ -239,15 +253,40 @@ def enqueue(actor, labels, key, tape=None, finishing=None):
     )
 
 
+def copy_count(value):
+    if type(value) is not int or not 1 <= value <= 20:
+        raise Problem("Choose 1 to 20 copies per label")
+    return value
+
+
+def legacy_ref(snapshot):
+    path = urlsplit(snapshot["url"]).path
+    if path.startswith("/c/"):
+        box = Container.objects.get(code=path[3:])
+        return "box:" + str(box.pk)
+    if path.startswith("/t/"):
+        return "tag:" + path[3:]
+    if path == "/" and snapshot["code"] == "TEST":
+        return "test"
+    raise Problem("Open the box or tag to print its current label", 409)
+
+
 @api
 def jobs(r, pk=None):
     if r.method == "GET":
-        return {"jobs": [jdata(j) for j in PrintJob.objects.order_by("-created")[:100]]}
+        return {
+            "jobs": [
+                jdata(j)
+                for j in PrintJob.objects.filter(archived=False).order_by("-created")[
+                    :100
+                ]
+            ]
+        }
     if r.method != "POST":
         raise Problem("POST required", 405)
     p = r.payload
     if pk:
-        j = PrintJob.objects.get(pk=pk)
+        j = PrintJob.objects.get(pk=pk, archived=False)
         action = p.get("action")
         if action == "cancel":
             if j.state not in ("queued", "held"):
@@ -277,31 +316,32 @@ def jobs(r, pk=None):
         if action == "reprint":
             if p.get("confirm") is not True:
                 raise Problem("Inspect the printer first, then confirm another copy")
+            if j.state in ("queued", "held", "sending"):
+                raise Problem("This job is still active", 409)
+            copies = copy_count(p.get("copies", 3))
+            unique = {}
+            for snapshot in j.labels:
+                ref = snapshot.get("ref") or legacy_ref(snapshot)
+                if ref not in unique:
+                    unique[ref] = definition(ref)
             return jdata(
                 enqueue(
                     r.user,
-                    j.labels,
-                    "reprint:" + r.headers["Idempotency-Key"],
+                    [label for label in unique.values() for _ in range(copies)],
+                    "reprint:" + str(r.user.pk) + ":" + r.headers["Idempotency-Key"],
                     j.tape_mm,
                     j.finishing,
                 )
             )
         raise Problem("Unknown print action")
-    copies = p.get("copies", 1)
+    copies = copy_count(p.get("copies", 3))
     refs = p.get("refs", [])
-    if (
-        type(copies) is not int
-        or not 1 <= copies <= 20
-        or not isinstance(refs, list)
-        or not refs
-        or len(refs) * copies > 50
-    ):
+    if not isinstance(refs, list) or not refs or len(refs) * copies > 50:
         raise Problem("Choose at most 50 labels and 1 to 20 copies")
-    labels = [
-        definition(text(ref, 100), p.get("include_title") is True)
-        for ref in refs
-        for _ in range(copies)
-    ]
+    labels = []
+    for ref in refs:
+        label = definition(text(ref, 100))
+        labels.extend([label] * copies)
     return jdata(
         enqueue(
             r.user,
@@ -330,22 +370,80 @@ def preview(r):
     return out
 
 
+def clear_previous_day(now):
+    # Called inside the worker's process lock and claim transaction, including
+    # the first tick after downtime. A job crossing the cutoff finishes first.
+    zone = ZoneInfo(settings.PRINT_TIME_ZONE)
+    local = now.astimezone(zone)
+    day = local.date() if local.hour >= 4 else local.date() - timedelta(days=1)
+    printer, _ = Printer.objects.get_or_create(pk=1)
+    if printer.last_cleanup == day:
+        return
+    cutoff = datetime.combine(day, time(4), tzinfo=zone)
+    old_jobs = PrintJob.objects.filter(archived=False, created__lt=cutoff).exclude(
+        state="sending"
+    )
+    for job in old_jobs.iterator():
+        # Keep the unique source key forever (including station callbacks).
+        # Retain compact troubleshooting fields separately from the visible queue.
+        job.result = compact_result(job.result)
+        if job.state in ("queued", "held"):
+            job.state = "cancelled"
+            job.detail = "Daily cleanup before sending"
+        job.archived = True
+        job.labels = []
+        job.save(update_fields=["archived", "labels", "result", "state", "detail"])
+    printer.last_cleanup = day
+    printer.save(update_fields=["last_cleanup"])
+
+
+def compact_result(result):
+    summary = {
+        k: result[k]
+        for k in (
+            "BytesEncoded",
+            "BytesSent",
+            "PagesPlanned",
+            "PagesSent",
+            "PagesConfirmed",
+            "Completion",
+            "StatusType",
+            "ErrorBytes",
+            "Polls",
+        )
+        if k in result
+    }
+    observations = result.get("Observations") or []
+    if observations:
+        last = observations[-1].get("Status", {})
+        summary["StatusType"] = last.get("Type")
+        summary["ErrorBytes"] = [last.get("ErrorInfo1"), last.get("ErrorInfo2")]
+    return summary
+
+
 def work_once():
     # The process lock spans claim, physical send and result persistence, including status checks.
-    with printer_lock():
+    with printer_lock() as lock_fd:
         with transaction.atomic():
             # A previous worker died after claim: never resend automatically.
             PrintJob.objects.filter(state="sending").update(
                 state="outcome_unknown",
                 detail="Worker stopped while sending. Inspect physical output before reprinting.",
             )
+            clear_previous_day(timezone.now())
             PrintJob.objects.filter(
-                state="queued", created__lt=timezone.now() - timedelta(hours=1)
+                archived=False,
+                state="queued",
+                created__lt=timezone.now() - timedelta(hours=1),
             ).update(
                 state="held",
                 detail="Held after more than one hour. Resume deliberately.",
             )
-            j = PrintJob.objects.filter(state="queued").order_by("created").first()
+            j = (
+                PrintJob.objects.filter(archived=False, state="queued")
+                .order_by("created")
+                .first()
+            )
             if not j:
                 return False
             j.state = "sending"
@@ -358,12 +456,13 @@ def work_once():
                 "images": images,
                 "tape_mm": j.tape_mm,
                 "finishing": j.finishing,
-            }
+            },
+            lock_fd=lock_fd,
         )
         with transaction.atomic():
             j.state = result["state"]
             j.detail = result.get("detail", "")[:500]
-            j.result = result.get("result", {})
+            j.result = compact_result(result.get("result", {}))
             j.save()
             if result.get("status"):
                 p, _ = Printer.objects.get_or_create(pk=1)

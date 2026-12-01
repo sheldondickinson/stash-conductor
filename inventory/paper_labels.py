@@ -1,4 +1,4 @@
-"""A4 paper labels: saved box identities, vector QR modules, adjacent pairs."""
+"""A4 paper labels: saved box identities, vector QR modules, selectable copies."""
 
 import io
 from functools import lru_cache
@@ -35,7 +35,9 @@ def fonts():
 def box_label(box):
     return {
         "code": box.code,
-        "title": box.name,
+        "random_name": box.random_name,
+        "title": box.title,
+        "ref": "box:" + str(box.pk),
         "url": settings.ORIGIN + "/c/" + box.code,
     }
 
@@ -63,7 +65,7 @@ def fit_text(value, font, size, width, minimum=9):
     return value, size
 
 
-def render_pdf(boxes, title="Stash box labels", sample=False):
+def render_pdf(boxes, title="Stash box labels", sample=False, copies=3):
     if not boxes:
         raise ValueError("Choose at least one box")
     output = io.BytesIO()
@@ -72,8 +74,23 @@ def render_pdf(boxes, title="Stash box labels", sample=False):
     pdf.setAuthor("Stash Conductor")
     font = fonts()
     labels = [box_label(box) for box in boxes]
-    matrices = {x["url"]: qr_matrix(x["url"]) for x in labels}
-    pages = (len(boxes) + 11) // 12
+    if type(copies) is not int or not 1 <= copies <= 20:
+        raise ValueError("Choose 1 to 20 copies")
+    # Reuse one vector form per QR, even for large repeated print runs.
+    for label_index, label in enumerate(labels):
+        matrix = qr_matrix(label["url"])
+        unit = QR_SIZE / len(matrix)
+        label["form"] = f"qr{label_index}"
+        pdf.beginForm(label["form"], 0, 0, QR_SIZE, QR_SIZE)
+        path = pdf.beginPath()
+        for row, values in enumerate(matrix):
+            for col, dark in enumerate(values):
+                if dark:
+                    path.rect(col * unit, (len(matrix) - row - 1) * unit, unit, unit)
+        pdf.drawPath(path, fill=1, stroke=0)
+        pdf.endForm()
+    cells = [label for label in labels for _ in range(copies)]
+    pages = (len(cells) + 23) // 24
     for page in range(pages):
         pdf.setFillColorRGB(0, 0, 0)
         pdf.setFont(font, 7)
@@ -84,41 +101,29 @@ def render_pdf(boxes, title="Stash box labels", sample=False):
         )
         pdf.drawString(MARGIN, A4[1] - 6 * mm, heading)
         pdf.drawRightString(A4[0] - MARGIN, 5 * mm, f"{page + 1} / {pages}")
-        for index, label in enumerate(labels[page * 12 : (page + 1) * 12]):
-            matrix = matrices[label["url"]]
-            for copy in range(2):
-                cell = index * 2 + copy
-                x = MARGIN + (cell % 4) * CELL_W
-                y = A4[1] - MARGIN - (cell // 4 + 1) * CELL_H
-                # Boundaries are well outside QR and text clear areas. Empty cells stay empty.
-                pdf.setStrokeColorRGB(0.75, 0.75, 0.75)
-                pdf.setLineWidth(0.25)
-                pdf.rect(x, y, CELL_W, CELL_H, stroke=1, fill=0)
-                pdf.setFillColorRGB(0, 0, 0)
-                name, size = fit_text(label["title"], font, 14, CELL_W - 6 * mm)
-                pdf.setFont(font, size)
-                pdf.drawCentredString(x + CELL_W / 2, y + CELL_H - 5 * mm, name)
-                code, size = fit_text(
-                    label["code"], "StashLabelBold", 10, CELL_W - 6 * mm, 7
-                )
-                pdf.setFont("StashLabelBold", size)
-                pdf.drawCentredString(x + CELL_W / 2, y + CELL_H - 9 * mm, code)
-                unit = QR_SIZE / len(matrix)
-                left, bottom = x + (CELL_W - QR_SIZE) / 2, y + 7.5 * mm
-                path = pdf.beginPath()
-                for row, values in enumerate(matrix):
-                    for col, dark in enumerate(values):
-                        if dark:
-                            path.rect(
-                                left + col * unit,
-                                bottom + (len(matrix) - row - 1) * unit,
-                                unit,
-                                unit,
-                            )
-                pdf.drawPath(path, fill=1, stroke=0)
-                pdf.setFont(font, 6)
-                pdf.drawString(x + 3 * mm, y + 3 * mm, "Stash")
-                pdf.drawRightString(x + CELL_W - 3 * mm, y + 3 * mm, "Room __________")
+        for cell, label in enumerate(cells[page * 24 : (page + 1) * 24]):
+            x = MARGIN + (cell % 4) * CELL_W
+            y = A4[1] - MARGIN - (cell // 4 + 1) * CELL_H
+            # Boundaries are well outside QR and text clear areas. Empty cells stay empty.
+            pdf.setStrokeColorRGB(0.75, 0.75, 0.75)
+            pdf.setLineWidth(0.25)
+            pdf.rect(x, y, CELL_W, CELL_H, stroke=1, fill=0)
+            pdf.setFillColorRGB(0, 0, 0)
+            name, size = fit_text(label["random_name"], font, 14, CELL_W - 6 * mm)
+            pdf.setFont(font, size)
+            pdf.drawCentredString(x + CELL_W / 2, y + CELL_H - 5 * mm, name)
+            code, size = fit_text(
+                label["code"], "StashLabelBold", 10, CELL_W - 6 * mm, 7
+            )
+            pdf.setFont("StashLabelBold", size)
+            pdf.drawCentredString(x + CELL_W / 2, y + CELL_H - 9 * mm, code)
+            pdf.saveState()
+            pdf.translate(x + (CELL_W - QR_SIZE) / 2, y + 7.5 * mm)
+            pdf.doForm(label["form"])
+            pdf.restoreState()
+            caption, size = fit_text(label["title"], font, 10, CELL_W - 5 * mm, 8)
+            pdf.setFont(font, size)
+            pdf.drawCentredString(x + CELL_W / 2, y + 3 * mm, caption)
         pdf.showPage()
     pdf.save()
     return output.getvalue()

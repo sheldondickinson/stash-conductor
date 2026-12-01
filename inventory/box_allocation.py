@@ -8,16 +8,24 @@ from .models import BoxCode, BoxSequence, Container
 
 
 def next_number():
-    numbers = [
-        int(c[1:])
-        for c in Container.objects.values_list("code", flat=True)
-        if re.fullmatch(r"B\d+", c)
-    ]
+    # Include permanent reservations even if their boxes have since been archived.
+    codes = Container.objects.values_list("code", flat=True).union(
+        BoxCode.objects.values_list("code", flat=True)
+    )
+    numbers = {int(c[1:]) for c in codes if re.fullmatch(r"B\d+", c)}
     saved = (
         BoxSequence.objects.filter(pk=1).values_list("next_number", flat=True).first()
         or 1
     )
-    return max(saved, max(numbers, default=0) + 1)
+    # Releases before 0006 could seed a valid SQLite integer beyond the allocation range.
+    limit = 10**18
+    candidate = max(
+        saved if saved < limit else 1,
+        max((n for n in numbers if n < limit), default=0) + 1,
+    )
+    if candidate >= limit:
+        candidate = next(n for n in range(1, limit) if n not in numbers)
+    return candidate
 
 
 def reserve_code(explicit=""):
@@ -51,13 +59,14 @@ def create_box(payload, allocator=None):
 
     code = reserve_code(payload.get("code", ""))
     allocator = allocator or NameAllocator()
-    name = text(payload.get("name", ""), 160) or allocator.allocate(
-        text(payload.get("proposed_name", ""), 160)
-    )
+    random_name = allocator.allocate(text(payload.get("proposed_name", ""), 160))
     box = Container(
-        code=code, name=name, location=text(payload.get("location", ""), 300)
+        code=code,
+        random_name=random_name,
+        location=text(payload.get("location", ""), 300),
     )
     apply_box(box, payload)
+    box.name = box.title or random_name  # Compatibility for older readers.
     box.photo = photo(payload.get("photo", ""))
     box.save()
     return box

@@ -23,7 +23,8 @@ if settings.AUTH_MODE == "oidc":
         server_metadata_url=settings.OIDC_ISSUER.rstrip("/")
         + "/.well-known/openid-configuration",
         client_kwargs={
-            "scope": "openid profile email groups",
+            "scope": "openid profile email groups offline_access",
+            "default_timeout": 5,
             "code_challenge_method": "S256",
         },
         claims_options={"iss": {"essential": True, "value": settings.OIDC_ISSUER}},
@@ -74,6 +75,9 @@ def signin(request):
             if user:
                 attempt.delete()
                 login(request, user)
+                request.session.set_expiry(
+                    timezone.now() + timedelta(days=settings.HOUSEHOLD_SESSION_DAYS)
+                )
                 return redirect(next_url)
             attempt.count = (
                 attempt.count + 1
@@ -126,6 +130,10 @@ def resolve_identity(info):
 def callback(request):
     if settings.AUTH_MODE != "oidc":
         return HttpResponse(status=404)
+    from .oidc_session import begin_session, revoke, revoke_session
+
+    token = {}
+    starting_login = False
     try:
         token = oauth.identity.authorize_access_token(request)
         info = token[
@@ -135,9 +143,19 @@ def callback(request):
         destinations = request.session.get("return_destinations", {})
         dest = safe_next(destinations.pop(request.GET.get("state"), "/"))
         request.session["return_destinations"] = destinations
+        starting_login = True
+        if request.user.is_authenticated:
+            # A second tab can finish a valid login after the first one.
+            revoke_session(request, keep_grant=token.get("refresh_token"))
+            request.session.cycle_key()
         login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+        begin_session(request, token)
         return redirect(dest)
     except Exception:
+        if starting_login:
+            logout(request)
+        if token.get("refresh_token"):
+            revoke(token["refresh_token"])
         # Do not log codes, tokens or exception payloads.
         return HttpResponse(
             "Sign-in could not be completed. Access may not be granted, or the login expired. Start again.",
@@ -147,7 +165,10 @@ def callback(request):
 
 @require_POST
 def signout(request):
+    from .oidc_session import revoke_session
+
+    revoke_session(request)
     logout(request)
-    response = redirect("/auth/login")
+    response = redirect("/auth/signed-out")
     response["Clear-Site-Data"] = '"cache", "storage"'
     return response

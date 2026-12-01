@@ -95,122 +95,275 @@ func printOutcome(result pt.JobResult, err error) (string, string) {
 	return state, detail
 }
 
+// Prepare each page using the pinned model's pin layout, raster encoder and
+// page controls. Brother documents auto + half cut together for a finished
+// strip; the upstream batch preset sets only half cut.
+func preparePages(ctx context.Context, r Request, profile pt.ModelProfile, media pt.Media) ([][]byte, error) {
+	if r.Finishing != "batch-half" && r.Finishing != "single-full" && r.Finishing != "single-half" {
+		return nil, errors.New("unsupported cut option")
+	}
+	pins, err := profile.PinConfig(media)
+	if err != nil {
+		return nil, err
+	}
+	pages := make([][]byte, 0, len(r.Images))
+	for i, encoded := range r.Images {
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, errors.New("invalid image")
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil || cfg.Width > 1500 || cfg.Height != pins.PrintPins {
+			return nil, errors.New("invalid label dimensions")
+		}
+		im, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		label := pt.NewImageLabel(im, pt.ImageOptions{SourceDPI: 180, Sizing: pt.ImageSizingExact, Threshold: 128})
+		bitmap, err := pt.RenderMonochrome(ctx, label, pt.RenderSpec{PrintPins: pins.PrintPins, HeadDPI: 180, FeedDPI: 180})
+		if err != nil {
+			return nil, err
+		}
+		lines, err := pt.Rasterize(bitmap, pins)
+		if err != nil {
+			return nil, err
+		}
+		last := i == len(r.Images)-1
+		position := pt.PageMiddle
+		if i == 0 {
+			position = pt.PageFirst
+		} else if last {
+			position = pt.PageLast
+		}
+		opts := pt.PageOptions{MarginMM: 2, Compression: pt.CompressionPackBits}
+		switch r.Finishing {
+		case "batch-half":
+			opts.AutoCut, opts.HalfCut = true, len(r.Images) > 1
+			opts.Chain = !last
+			opts.PageCountCut = 1
+		case "single-full":
+			opts.AutoCut, opts.PageCountCut = true, 1
+		case "single-half":
+			opts.HalfCut = true
+		}
+		header, err := pt.EncodePageControl(profile, media, uint32(len(lines)), position, opts)
+		if err != nil {
+			return nil, err
+		}
+		var page bytes.Buffer
+		if i == 0 {
+			page.Write(pt.EncodeInitialization(profile))
+		}
+		page.Write(header)
+		for _, line := range lines {
+			page.Write(pt.EncodeRasterLine(line, pt.CompressionPackBits))
+		}
+		if last {
+			page.WriteByte(0x1a)
+		} else {
+			page.WriteByte(0x0c)
+		}
+		pages = append(pages, page.Bytes())
+	}
+	return pages, nil
+}
+
+type evidence struct {
+	confirmed, polls int
+	last             pt.StatusObservation
+	err              error
+}
+
+// SNMP exposes a sampled status, with no job ID. Count a fresh explicit 01
+// edge at most once. Editing phase, a repeated 01, and an old completion seen
+// before submission do not acknowledge another page.
+func observe(ctx context.Context, provider pt.StatusProvider, before pt.StatusObservation, pages int) evidence {
+	e := evidence{last: before}
+	for e.confirmed < pages {
+		current, err := provider.Next(ctx)
+		if err != nil {
+			e.err = err
+			break
+		}
+		e.polls++
+		if current.Status.ModelCode != 0x68 {
+			e.err = errors.New("status from unexpected printer")
+			break
+		}
+		previous := e.last
+		e.last = current
+		if statusProblem(current.Status) != "" {
+			e.err = &pt.PrinterStatusError{Status: current.Status}
+			break
+		}
+		if current.Status.Type == pt.StatusTurnedOff {
+			e.err = errors.New("printer turned off during printing")
+			break
+		}
+		if current.Status.Type == pt.StatusCompleted && previous.Status.Type != pt.StatusCompleted {
+			e.confirmed++
+		}
+	}
+	return e
+}
+
+// Keep accurate partial-write counts even when a TCP write returns n>0 and
+// an error. Replaying any prefix can duplicate a physical label.
+type countedConnection struct {
+	pt.Connection
+	bytes int
+}
+
+func (c *countedConnection) Write(ctx context.Context, p []byte) (int, error) {
+	n, err := c.Connection.Write(ctx, p)
+	c.bytes += n
+	return n, err
+}
+
+func send(ctx context.Context, conn pt.Connection, provider pt.StatusProvider, before pt.StatusObservation, pages [][]byte) (pt.JobResult, evidence, error) {
+	result := pt.JobResult{PagesPlanned: len(pages)}
+	for _, page := range pages {
+		result.BytesEncoded += len(page)
+	}
+	counted := &countedConnection{Connection: conn}
+	monitor, cancel := context.WithCancel(ctx)
+	defer cancel()
+	observations := make(chan evidence, 1)
+	var writeErr error
+	for i, page := range pages {
+		if writeErr = pt.WriteAll(ctx, counted, page); writeErr != nil {
+			break
+		}
+		result.PagesSent++
+		if i == 0 {
+			go func() { observations <- observe(monitor, provider, before, len(pages)) }()
+		}
+	}
+	// End the 9100 stream as soon as the last page has been submitted. The
+	// independent SNMP monitor can keep running after the TCP port is closed.
+	closeErr := conn.Close()
+	result.BytesSent = counted.bytes
+	if writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		cancel()
+	}
+	e := evidence{last: before}
+	if result.PagesSent > 0 {
+		e = <-observations
+	}
+	result.PagesConfirmed = e.confirmed
+	if writeErr != nil {
+		result.Completion = pt.Indeterminate
+		return result, e, writeErr
+	}
+	var deviceErr *pt.PrinterStatusError
+	switch {
+	case errors.As(e.err, &deviceErr) || (e.last.Status.Type == pt.StatusTurnedOff):
+		result.Completion = pt.Indeterminate
+	case e.confirmed == len(pages) && e.err == nil:
+		result.Completion = pt.Completed
+	default:
+		result.Completion = pt.SentUnconfirmed
+	}
+	return result, e, e.err
+}
+
 func main() {
 	var r Request
 	if json.NewDecoder(io.LimitReader(os.Stdin, 8<<20)).Decode(&r) != nil {
 		fail("Invalid bridge request")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	var printer *pt.Printer
-	if r.Action != "prepare" {
-		if len(os.Args) != 2 {
-			fail("Printer configuration unavailable")
-		}
-		raw, err := os.ReadFile(os.Args[1])
-		if err != nil {
-			fail("Printer configuration unavailable")
-		}
-		var c Config
-		if json.Unmarshal(raw, &c) != nil {
-			fail("Invalid printer configuration")
-		}
-		ip := net.ParseIP(c.Address)
-		if ip == nil || !ip.IsPrivate() {
-			fail("Printer must use an operator configured private IP address")
-		}
-		if c.Community == "" {
-			c.Community = "public"
-		}
-		profile, _ := pt.LookupModel(pt.ModelPTP750W)
-		conn, err := pt.DialTCP(ctx, pt.NetworkConfig{Address: c.Address, Timeout: 5 * time.Second})
-		if err != nil {
-			fail("Printer is unavailable. Check power and private network connection.")
-		}
-		provider, err := pt.NewSNMPStatusProvider(profile, pt.SNMPConfig{Target: c.Address, Version: pt.SNMPVersion2c, Community: c.Community, Timeout: 3 * time.Second})
-		if err != nil {
-			conn.Close()
-			fail("Printer status connection unavailable.")
-		}
-		printer, err = pt.OpenWithConnection(pt.ModelPTP750W, conn, &pacedStatus{StatusProvider: provider, interval: 500 * time.Millisecond})
-		if err != nil {
-			provider.Close()
-			conn.Close()
-			fail("Printer connection unavailable.")
-		}
-		defer printer.Close()
-		observed, statusErr := printer.Status(ctx)
-		if statusErr != nil {
-			fail("Printer status unavailable; no print data sent.")
-		}
-		if observed.Status.ModelCode != 0x68 {
-			fail("The configured device did not identify as a Brother PT-P750W; no print data sent.")
-		}
-		if r.Action == "status" {
-			obs, err := printer.Status(ctx)
-			if err != nil {
-				fail("Printer status unavailable. No tape or completion claim can be made.")
-			}
-			output(map[string]any{"state": "observed", "status": obs, "detail": statusDetail(obs.Status)})
-			return
-		}
-		if problem := statusProblem(observed.Status); problem != "" {
-			output(map[string]any{"state": "failed", "detail": "No print data sent. " + problem, "status": observed, "status_detail": problem})
-			return
-		}
-	}
-	if r.Action != "print" && r.Action != "prepare" {
+	if r.Action != "status" && r.Action != "print" && r.Action != "prepare" {
 		fail("Unsupported operation")
 	}
-	if len(r.Images) < 1 || len(r.Images) > 50 {
-		fail("Choose 1 to 50 labels")
+	if r.Action != "status" && (len(r.Images) < 1 || len(r.Images) > 50 || (r.Tape != 18 && r.Tape != 24)) {
+		fail("Choose 1 to 50 labels and 18 or 24 mm TZe tape")
 	}
-	if r.Tape != 18 && r.Tape != 24 {
-		fail("QR labels require 18 or 24 mm TZe tape")
-	}
-	media, _ := pt.TZe(float64(r.Tape))
-	labels := []pt.Label{}
-	for _, s := range r.Images {
-		raw, err := base64.StdEncoding.DecodeString(s)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(30+12*len(r.Images))*time.Second)
+	defer cancel()
+	profile, _ := pt.LookupModel(pt.ModelPTP750W)
+	var pages [][]byte
+	var media pt.Media
+	if r.Action != "status" {
+		media, _ = pt.TZe(float64(r.Tape))
+		var err error
+		pages, err = preparePages(ctx, r, profile, media)
 		if err != nil {
-			fail("Invalid image")
+			fail(err.Error())
 		}
-		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
-		if err != nil || cfg.Width > 1500 || cfg.Height > 128 {
-			fail("Invalid label dimensions")
+		if r.Action == "prepare" {
+			total := 0
+			for _, page := range pages {
+				total += len(page)
+			}
+			output(map[string]any{"state": "prepared", "bytes": total, "manifest": map[string]any{"Pages": len(pages), "Finishing": r.Finishing}})
+			return
 		}
-		im, err := png.Decode(bytes.NewReader(raw))
-		if err != nil {
-			fail("Invalid PNG")
-		}
-		labels = append(labels, pt.NewImageLabel(im, pt.ImageOptions{SourceDPI: 180, Sizing: pt.ImageSizingExact, Threshold: 128}))
 	}
-	finish := pt.FinishSingleFull
-	switch r.Finishing {
-	case "single-full":
-	case "single-half":
-		finish = pt.FinishSingleHalf
-	case "batch-half":
-		finish = pt.FinishBatchHalf
-	default:
-		fail("Unsupported cut option")
+	if len(os.Args) != 2 {
+		fail("Printer configuration unavailable")
 	}
-	opts := pt.PrintOptions{Finishing: finish, MarginMM: 2, Preflight: pt.PreflightRequired, MediaCheck: pt.MediaMatchRequired, Completion: pt.CompletionObserveIfAvailable}
-	if r.Action == "prepare" {
-		job, err := pt.Prepare(ctx, pt.ModelPTP750W, labels, media, opts)
-		if err != nil {
-			fail(fmt.Sprint(err))
-		}
-		output(map[string]any{"state": "prepared", "bytes": len(job.Payload()), "manifest": job.Manifest()})
+	raw, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		fail("Printer configuration unavailable")
+	}
+	var c Config
+	if json.Unmarshal(raw, &c) != nil {
+		fail("Invalid printer configuration")
+	}
+	if ip := net.ParseIP(c.Address); ip == nil || !ip.IsPrivate() {
+		fail("Printer must use an operator configured private IP address")
+	}
+	if c.Community == "" {
+		c.Community = "public"
+	}
+	provider, err := pt.NewSNMPStatusProvider(profile, pt.SNMPConfig{Target: c.Address, Version: pt.SNMPVersion2c, Community: c.Community, Timeout: 3 * time.Second})
+	if err != nil {
+		fail("Printer status connection unavailable. No print data sent.")
+	}
+	defer provider.Close()
+	status := &pacedStatus{StatusProvider: provider, interval: 500 * time.Millisecond}
+	before, err := status.Snapshot(ctx)
+	if err != nil {
+		fail("Printer status unavailable. Check its power and connection. No print data sent.")
+	}
+	if before.Status.ModelCode != 0x68 {
+		fail("Unexpected printer model. No print data sent.")
+	}
+	out := map[string]any{"state": "observed", "status": before, "detail": statusDetail(before.Status)}
+	if r.Action == "status" {
+		output(out)
 		return
 	}
-	result, err := printer.PrintBatch(ctx, labels, media, opts)
-	state, detail := printOutcome(result, err)
-	out := map[string]any{"state": state, "detail": detail, "result": result}
-	if len(result.Observations) > 0 {
-		obs := result.Observations[len(result.Observations)-1]
-		out["status"] = obs
-		out["status_detail"] = statusDetail(obs.Status)
+	problem := statusProblem(before.Status)
+	if problem == "" && (before.Status.Phase != pt.PhaseEditing || before.Status.PhaseNumber != 0 || before.Status.Type == pt.StatusTurnedOff) {
+		problem = "Printer is not ready to receive another job."
 	}
+	if problem == "" && (before.Status.MediaKind != media.Kind || before.Status.MediaWidthMM != media.ProtocolWidthMM) {
+		problem = "Load the selected width of laminated TZe tape."
+	}
+	if problem == "" && (before.Status.TapeColor == 0xf0 || before.Status.TapeColor == 0xf1 || before.Status.TapeColor == 0xff) {
+		problem = "This cassette cannot be cut with the selected label settings."
+	}
+	if problem != "" {
+		out["state"], out["detail"], out["status_detail"] = "failed", "No print data sent. "+problem, problem
+		output(out)
+		return
+	}
+	conn, err := pt.DialTCP(ctx, pt.NetworkConfig{Address: c.Address, Timeout: 5 * time.Second})
+	if err != nil {
+		fail("Printer connection unavailable. No print data sent.")
+	}
+	result, e, err := send(ctx, conn, status, before, pages)
+	state, detail := printOutcome(result, err)
+	out = map[string]any{"state": state, "detail": detail, "status": e.last, "status_detail": statusDetail(e.last.Status),
+		"result": map[string]any{
+			"BytesEncoded": result.BytesEncoded, "BytesSent": result.BytesSent, "PagesPlanned": result.PagesPlanned, "PagesSent": result.PagesSent,
+			"PagesConfirmed": result.PagesConfirmed, "Completion": result.Completion, "Polls": e.polls,
+			"StatusType": byte(e.last.Status.Type), "ErrorBytes": []int{int(e.last.Status.ErrorInfo1), int(e.last.Status.ErrorInfo2)},
+		}}
 	output(out)
 }

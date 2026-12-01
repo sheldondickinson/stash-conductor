@@ -159,3 +159,77 @@ dialog {
 
 #bulk-custom-label[hidden] { display: none; }
 #dialog-content > h2 { padding-right: 48px; }
+
+.help-link, .household-card h3 a, .household-guide a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--c313-size-target);
+  color: var(--c313-color-accent);
+}
+.help-link { padding-inline: var(--c313-space-8); }
+.household-card, .box-meta, .household-box .capture-form {
+  padding: var(--c313-space-16);
+}
+.box-card-head, .box-classification, .item-line, .item-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--c313-space-8);
+}
+.box-card-head { justify-content: space-between; }
+.box-code { font-family: var(--c313-font-mono); overflow-wrap: anywhere; }
+.contents-count, .box-classification strong {
+  display: inline-block;
+  padding: var(--c313-space-4) var(--c313-space-8);
+  border: 1px solid var(--c313-color-border);
+  border-radius: var(--c313-radius-control);
+  font-size: var(--c313-type-support);
+}
+.contents-count { background: var(--c313-color-elevated); font-weight: var(--c313-weight-strong); }
+.box-classification { margin-bottom: var(--c313-space-8); color: var(--muted); }
+.box-classification strong { color: var(--text); }
+.household-card h3 { margin: 0; font-size: var(--c313-type-section); }
+.household-card h3 a { color: var(--text); text-underline-offset: .18em; }
+.household-box, .household-card, .box-item, .batch-box-row { overflow-wrap: anywhere; min-width: 0; }
+.household-box header { margin-bottom: var(--c313-space-24); }
+.household-box h1 { margin-bottom: var(--c313-space-4); }
+.household-box .box-title { font-size: var(--c313-type-section); }
+.box-title { margin-bottom: var(--c313-space-8); }
+.box-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--c313-space-24); }
+.box-columns h2, .box-meta h2 { font-size: var(--c313-type-section); margin-bottom: var(--c313-space-8); }
+.household-box summary, .packing-tools summary { min-height: var(--c313-size-target); padding-block: var(--c313-space-12); cursor: pointer; }
+.household-box .capture-form label:first-child { margin-top: 0; }
+#draft-state { display: block; }
+#draft-state:empty, #quick-box-status:empty { display: none; }
+.box-item { padding: var(--c313-space-8) 0; border-bottom: 1px solid var(--line); }
+.item-line { flex-wrap: nowrap; }
+.item-line img { width: 52px; height: 52px; border-radius: var(--c313-radius-control); object-fit: cover; }
+.item-line small { display: block; }
+.item-name { color: var(--text); padding: var(--c313-space-4); text-align: start; background: transparent; text-decoration: underline; }
+.item-controls button { padding-inline: var(--c313-space-12); }
+.box-meta { margin-block: var(--c313-space-24); background: var(--card); border: 1px solid var(--line); border-radius: var(--c313-radius-card); }
+#quick-box-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--c313-space-8); align-items: end; }
+#quick-box-form label { margin-top: 0; }
+.batch-box-row { padding-block: var(--c313-space-8); border-bottom: 1px solid var(--line); }
+.batch-box-row a { display: inline-flex; min-height: var(--c313-size-target); align-items: center; margin-left: var(--c313-space-8); }
+.household-guide { max-width: 68ch; margin-inline: auto; }
+.household-guide li { margin-block: var(--c313-space-24); }
+.household-guide li h2 { font-size: var(--c313-type-section); }
+.household-guide p a { min-height: 0; display: inline; }
+#container-list, #box-search-results, .packing-tools { margin-bottom: var(--c313-space-24); }
+@media (max-width: 720px) {
+  .box-columns, #quick-box-form { grid-template-columns: minmax(0, 1fr); }
+  .box-columns { gap: var(--c313-space-16); }
+  .top { padding-inline: var(--c313-space-12); gap: var(--c313-space-4); }
+  .top-actions { gap: 0; }
+  .top-actions button { padding-inline: var(--c313-space-8); }
+}
+#box-heading .box-card-head { margin-bottom: 0; }
+#box-heading .eyebrow { margin: 0; }
+.box-details-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--c313-size-target);
+  font-size: var(--c313-type-support);
+}
+#notice button.link { color: var(--c313-color-on-accent); }

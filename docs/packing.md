@@ -5,10 +5,10 @@ Open **Pack** to prepare tags, work through boxes, move them and print a manifes
 1. Create a batch in **Prepare tags**. Each tag has a different permanent URL and readable code. Generation is not encoding.
 2. Encode and read back one sticker, using the station or the phone workflow below. Optionally queue its matching label after verification. Check the print queue separately.
 3. Open the tag URL or scan its QR. Create a box or select an existing box. Assignment requires a confirmed server response.
-4. Add a whole box description, photo, physical location and intended room. Category, count and review date are optional. Your keyboard microphone can dictate into ordinary text fields.
-5. Save, then choose **Add items and photos**, **Print label** or **Scan next box**. Detailed items are optional. The Add screen supports repeated photo captures and quantities.
+4. An assigned tag or box QR opens **Contents** and **Add an item**. Enter a few words or add a photo and press **Add item**. Repeat in the same box. Tap **Edit** or **Remove** beside an entry to correct it.
+5. In **Box details**, enter an optional title, choose or type a category and select **Moving** or **Long-term storage**. Save those details. **Location and packing notes** holds the longer description, photo, destination and existing packing fields.
 
-Use the permanent identifier label without a title when contents will change. A second label with the short title can be replaced separately. Never create another inventory box just to reprint or replace a tag.
+The label shows the permanent code, random given name, current title and QR. After editing a title you can print an updated label. Every earlier QR still opens the same box. Never create another inventory box just to reprint or replace a tag.
 
 ## Places and moves
 
@@ -34,4 +34,4 @@ On supported iPhones, a background NDEF HTTPS read displays a notification. Tapp
 
 Sources: [NFC Tools for iOS](https://www.wakdev.com/en/apps/nfc-tools-ios.html), [Apple background NFC](https://developer.apple.com/documentation/CoreNFC/adding-support-for-background-tag-reading).
 
-Prepare twelve empty named boxes at once with **Create boxes in bulk**, then cut out paired A4 labels. See [paper label guide](paper-labels.md).
+Prepare twelve empty named boxes at once with **Create boxes in bulk**, then cut out the A4 labels. See [paper label guide](paper-labels.md).

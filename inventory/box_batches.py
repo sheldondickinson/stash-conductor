@@ -31,7 +31,7 @@ def bdata(batch, details=True):
         "name": batch.name,
         "created": batch.created.isoformat(),
         "count": len(members),
-        "pages": (len(members) + 11) // 12,
+        "pages": (len(members) + 7) // 8,
         "defaults": batch.defaults,
         "first_code": members[0].box.code if members else "",
         "last_code": members[-1].box.code if members else "",
@@ -46,15 +46,21 @@ def preview(r):
     count = quantity(int(r.GET.get("count", "12")))
     names = NameAllocator()
     start = next_number()
+    proposed = [names.allocate() for _ in range(count)]
     return {
         "count": count,
-        "pages": (count + 11) // 12,
-        "labels": count * 2,
+        "pages": (count + 7) // 8,
+        "labels": count * 3,
         "maximum": MAX_BOXES,
         "reserved": False,
         "boxes": [
-            {"code": f"B{start + n:03d}", "name": names.allocate()}
-            for n in range(count)
+            {
+                "code": f"B{start + n:03d}",
+                "name": name,
+                "random_name": name,
+                "title": "",
+            }
+            for n, name in enumerate(proposed)
         ],
     }
 
@@ -74,7 +80,8 @@ def batches(r, pk=None):
             rows = rows.filter(
                 Q(name__icontains=query)
                 | Q(members__box__code__icontains=query)
-                | Q(members__box__name__icontains=query)
+                | Q(members__box__random_name__icontains=query)
+                | Q(members__box__title__icontains=query)
             ).distinct()
         return {"batches": [bdata(batch, details=False) for batch in rows[:100]]}
     if r.method != "POST" or pk:
@@ -96,9 +103,10 @@ def batches(r, pk=None):
         "physical_location_id": p.get("physical_location_id") or None,
         "destination": text(p.get("destination", ""), 160),
         "packing_state": "empty",
+        "designation": p.get("designation", "moving"),
     }
     proposed = p.get("proposed_names", [])
-    overrides = p.get("name_overrides", {})
+    overrides = p.get("titles", p.get("name_overrides", {}))
     if (
         not isinstance(proposed, list)
         or len(proposed) not in (0, count)
@@ -109,7 +117,7 @@ def batches(r, pk=None):
     if any(not k.isdigit() or not 0 <= int(k) < count for k in overrides):
         raise Problem("Invalid name position")
     overrides = {int(k): text(v, 160) for k, v in overrides.items()}
-    allocator = NameAllocator(overrides.values())
+    allocator = NameAllocator()
     batch = BoxBatch.objects.create(
         request_id=request_id,
         request_digest=digest,
@@ -121,7 +129,7 @@ def batches(r, pk=None):
         box = create_box(
             {
                 **defaults,
-                "name": overrides.get(index, ""),
+                "title": overrides.get(index, ""),
                 "proposed_name": proposed[index] if proposed else "",
             },
             allocator,
@@ -166,8 +174,11 @@ def labels(r, pk=None):
         else:
             boxes = selected_boxes(r.GET.get("boxes", "").split(","))
         title, date = "Selected boxes", timezone.localdate()
+    raw_copies = r.GET.get("copies", "3")
+    if raw_copies not in {str(n) for n in range(1, 21)}:
+        raise Problem("Choose 1 to 20 copies per box")
     try:
-        content = render_pdf(boxes, title)
+        content = render_pdf(boxes, title, copies=int(raw_copies))
     except Exception:
         # Rendering cannot undo or repeat creation. Keep the retry at this read endpoint.
         return HttpResponse(
@@ -192,12 +203,14 @@ def name_unnamed(r):
     allocator = NameAllocator()
     for box, requested in zip(boxes, chosen):
         revision(box, requested)
-        if box.name.strip():
+        if box.random_name:
             raise Problem(
                 "Select only unnamed boxes. Existing names are preserved.", 409
             )
         before = cdata(box)
-        box.name = allocator.allocate()
+        box.random_name = allocator.allocate()
+        if not box.name:
+            box.name = box.random_name
         box.revision += 1
         box.save()
         event(r, "container", box, "name", before)

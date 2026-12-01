@@ -18,10 +18,28 @@ class Identity(models.Model):
         ]
 
 
+class OIDCGrant(models.Model):
+    # A separate row lets simultaneous tabs share one rotating grant without saving
+    # or rewriting a stale copy of the Django session.
+    session = models.OneToOneField(
+        "sessions.Session", on_delete=models.CASCADE, primary_key=True
+    )
+    token = models.BinaryField()
+    check_at = models.DateTimeField()
+    lease_until = models.DateTimeField(null=True)
+
+
 class Container(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     code = models.CharField(max_length=24, unique=True)
     name = models.CharField(max_length=160, blank=True)
+    random_name = models.CharField(max_length=160, editable=False)
+    title = models.CharField(max_length=160, blank=True)
+    designation = models.CharField(
+        max_length=8,
+        choices=(("moving", "Moving"), ("storage", "Long-term storage")),
+        default="moving",
+    )
     location = models.CharField(max_length=300, blank=True)
     photo = models.CharField(max_length=100, blank=True)
     revision = models.PositiveIntegerField(default=1)
@@ -161,8 +179,9 @@ class Printer(models.Model):
     id = models.PositiveSmallIntegerField(primary_key=True, default=1)
     name = models.CharField(max_length=100, default="Brother PT-P750W")
     tape_mm = models.PositiveSmallIntegerField(default=24)
-    finishing = models.CharField(max_length=24, default="single-full")
+    finishing = models.CharField(max_length=24, default="batch-half")
     revision = models.PositiveIntegerField(default=1)
+    last_cleanup = models.DateField(null=True)
     last_check = models.DateTimeField(null=True)
     status = models.JSONField(default=dict)
 
@@ -171,6 +190,7 @@ class PrintJob(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     actor = models.ForeignKey(User, on_delete=models.PROTECT)
     source_key = models.CharField(max_length=100, unique=True)
+    archived = models.BooleanField(default=False, db_index=True)
     labels = models.JSONField()
     tape_mm = models.PositiveSmallIntegerField()
     finishing = models.CharField(max_length=24)

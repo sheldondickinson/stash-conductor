@@ -17,4 +17,4 @@
 !integrations/ptouch/
 !integrations/ptouch/go.mod
 !integrations/ptouch/go.sum
-!integrations/ptouch/main.go
+!integrations/ptouch/*.go

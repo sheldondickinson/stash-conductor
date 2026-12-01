@@ -1,0 +1,189 @@
+import io
+import json
+import tempfile
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import zxingcpp
+from django.contrib.auth.models import User
+from django.test import TestCase, override_settings
+from PIL import Image
+from pypdf import PdfReader
+
+from .api import Problem
+from .models import Container, Printer, PrintJob, Tag, TagBatch
+from .printing import definition, enqueue, png, printer_lock, work_once
+
+
+class HouseholdPrintTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("packer")
+        self.client.force_login(self.user)
+        self.box = Container.objects.create(
+            code="B007",
+            name="Legacy label",
+            random_name="Mabel",
+            title="Kitchen utensils",
+        )
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        config = override_settings(
+            ORIGIN="https://stash.example.org",
+            DATA_DIR=Path(self.tmp.name),
+            PRINT_TIME_ZONE="Australia/Sydney",
+        )
+        config.enable()
+        self.addCleanup(config.disable)
+
+    def post(self, path, payload, key=None):
+        return self.client.post(
+            "/api/print-jobs" + path,
+            json.dumps(payload),
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=key or str(uuid.uuid4()),
+        )
+
+    def test_default_and_override_include_current_text_in_all_label_paths(self):
+        ref = f"box:{self.box.pk}"
+        label = definition(ref)
+        job = self.post("", {"refs": [ref]}).json()
+        self.assertEqual(job["labels"], [label] * 3)
+        self.assertEqual(job["finishing"], "batch-half")
+        for copies in (1, 4):
+            job = self.post("", {"refs": [ref], "copies": copies}).json()
+            self.assertEqual(len(job["labels"]), copies)
+        for copies in (0, True, 21):
+            self.assertEqual(
+                self.post("", {"refs": [ref], "copies": copies}).status_code, 400
+            )
+        tag = Tag.objects.create(
+            token="stabletoken",
+            code="TAG7",
+            container=self.box,
+            batch=TagBatch.objects.create(name="sample"),
+        )
+        for ref, url in (
+            (ref, label["url"]),
+            ("tag:" + tag.token, definition("tag:" + tag.token)["url"]),
+        ):
+            current = definition(ref)
+            self.assertEqual(
+                (current["random_name"], current["title"]),
+                ("Mabel", "Kitchen utensils"),
+            )
+            for tape in (18, 24):
+                raster = png(current, tape)
+                self.assertNotEqual(raster, png({**current, "title": ""}, tape))
+                self.assertNotEqual(
+                    raster, png({**current, "random_name": "Nigel"}, tape)
+                )
+                self.assertEqual(
+                    [
+                        x.text
+                        for x in zxingcpp.read_barcodes(Image.open(io.BytesIO(raster)))
+                    ],
+                    [url],
+                )
+        for query, count in (("", 3), ("&copies=1", 1), ("&copies=4", 4)):
+            response = self.client.get("/api/box-labels.pdf?codes=B007" + query)
+            lines = (
+                PdfReader(io.BytesIO(response.content))
+                .pages[0]
+                .extract_text()
+                .splitlines()
+            )
+            for word in ("Mabel", "Kitchen utensils", "B007"):
+                self.assertEqual([line.strip() for line in lines].count(word), count)
+        self.assertEqual(
+            self.client.get("/api/box-labels.pdf?codes=B007&copies=-1").status_code, 400
+        )
+
+    def test_current_reprint_resolves_legacy_snapshot_and_preserves_original(self):
+        snapshot = {
+            "code": "B007",
+            "title": "Previous name",
+            "url": "https://stash.example.org/c/B007",
+        }
+        j = enqueue(self.user, [snapshot, snapshot], "legacy")
+        self.assertEqual(
+            self.post(f"/{j.pk}", {"action": "reprint", "confirm": True}).status_code,
+            409,
+        )
+        PrintJob.objects.filter(pk=j.pk).update(state="outcome_unknown")
+        key = str(uuid.uuid4())
+        payload = {"action": "reprint", "confirm": True, "copies": 2}
+        repeated = self.post(f"/{j.pk}", payload, key).json()
+        self.assertEqual(self.post(f"/{j.pk}", payload, key).json(), repeated)
+        self.assertEqual(repeated["labels"], [definition(f"box:{self.box.pk}")] * 2)
+        j.refresh_from_db()
+        self.assertEqual(j.labels, [snapshot, snapshot])
+        self.assertEqual(j.state, "outcome_unknown")
+
+    def test_cleanup_on_local_day_boundary_retains_only_diagnostics_and_dedup(self):
+        now = datetime(2026, 11, 30, 17, tzinfo=timezone.utc)  # Dec 1, 04:00 Sydney
+        states = [
+            "completed",
+            "queued",
+            "held",
+            "failed",
+            "sent_unconfirmed",
+            "outcome_unknown",
+            "cancelled",
+            "sending",
+        ]
+        for i, state in enumerate(states):
+            job = enqueue(self.user, [definition("test")], f"archived-{i}")
+            PrintJob.objects.filter(pk=job.pk).update(
+                state=state,
+                created=now - timedelta(hours=1),
+                result={
+                    "BytesSent": 7,
+                    "Observations": [{"Status": {"Type": "error", "ErrorInfo2": 4}}],
+                },
+            )
+        current = enqueue(self.user, [definition("test")], "new")
+        PrintJob.objects.filter(pk=current.pk).update(created=now, state="held")
+        with (
+            patch("inventory.printing.timezone.now", return_value=now),
+            patch("inventory.printing.bridge") as bridge,
+        ):
+            self.assertFalse(work_once())
+            self.assertFalse(work_once())
+            bridge.assert_not_called()
+        self.assertEqual(
+            Printer.objects.get(pk=1).last_cleanup.isoformat(), "2026-12-01"
+        )
+        archive = PrintJob.objects.filter(archived=True)
+        self.assertEqual(archive.count(), len(states))
+        for index, original in enumerate(states):
+            row = archive.get(source_key=f"archived-{index}")
+            self.assertEqual(row.labels, [])
+            self.assertEqual(row.result["BytesSent"], 7)
+            self.assertNotIn("Observations", row.result)
+            expected = {
+                "queued": "cancelled",
+                "held": "cancelled",
+                "sending": "outcome_unknown",
+            }.get(original, original)
+            self.assertEqual(row.state, expected)
+            self.assertEqual(
+                enqueue(self.user, [definition("test")], row.source_key).pk, row.pk
+            )
+            self.assertEqual(
+                self.post(f"/{row.pk}", {"action": "resume"}).status_code, 404
+            )
+        self.assertEqual(
+            [x["id"] for x in self.client.get("/api/print-jobs").json()["jobs"]],
+            [str(current.pk)],
+        )
+
+    def test_active_sender_cannot_be_interrupted_by_cleanup(self):
+        job = enqueue(self.user, [definition("test")], "active")
+        PrintJob.objects.filter(pk=job.pk).update(state="sending")
+        with printer_lock(), self.assertRaises(Problem):
+            work_once()
+        job.refresh_from_db()
+        self.assertEqual(job.state, "sending")
+        self.assertFalse(job.archived)

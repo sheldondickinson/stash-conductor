@@ -4,7 +4,7 @@
 
 **Put it anywhere. Find it when you need it.**
 
-A small, mobile-first shared workshop inventory. Pick a tub once, capture a photo or rough description, and choose **Save & next**. Unknown boards, mixed cables and bags of screws are useful records without a catalogue or a precise count.
+A mobile-first household inventory. Scan a box, enter a few words or take a photo, then choose **Add item**. The same box stays open for the next item. Unknown boards, mixed cables and bags of screws are useful records without a catalogue or a precise count.
 
 - Containers with permanent codes, locations and real QR labels; individual or batch creation.
 - Photo-only capture, rough descriptions, fuzzy text search and original phrases preserved.
@@ -36,10 +36,12 @@ See [authentication](docs/authentication.md). `AUTH_MODE=oidc` completely disabl
 
 ## Daily use
 
-1. Use **Pack → Create boxes in bulk** for twelve empty named boxes and a paired A4 label sheet, or create one box with an automatic code and given name. Initial location is optional.
-2. Scan or select the box. Its saved name and permanent code stay visible while adding contents.
-3. Take a photo, enter a rough description, or dictate using the keyboard. Save & next.
-4. Find by description, alias, visible marking or confirmed metadata. Open a result for take-out, return, move, corrections and history.
+Open **How to use Stash** in the app for a step-by-step phone guide.
+
+1. Open **Pack** to create one box or a batch. Each box gets a permanent code and a random given name. Add a short title such as “Kitchen utensils” when you know what is inside.
+2. Print Brother tape or A4 labels. Choose a copy count or use the default of three. Existing QR codes and assigned NFC stickers open the box.
+3. Add a short description or photo and tap **Add item**. Edit or remove entries in **Contents**. In **Box details**, set the category and choose **Moving** or **Long-term storage**.
+4. Use **Find** to search for the item or box. Filter by moving or storage. Open an item for take-out, return, move, corrections and history.
 
 Count blank means unknown. A bag can remain one batch. “Not found here” retains its last tub while making uncertainty explicit. Moving a container changes its shared location, without rewriting its contents. Original images and history are retained when records are removed. There is no permanent-delete button.
 

@@ -6,6 +6,10 @@ Use the independent tag registry and [phone preparation workflow](packing.md) fo
 
 Apple documents background NDEF URI reading on supported iPhones. After the notification tap, a URL can open a linked native application or Safari. This does not guarantee launch into an installed PWA. The dependable path is the HTTPS browser route, with authentication returning to the exact tag, box or item and its query parameters. Stash does not depend on Web NFC, a custom URL scheme, a personal automation for each box or Home Assistant.
 
+## Returning to a box
+
+Use the same Safari profile or Home Screen installation when you return. After signing in, close it, reopen it and rescan a box after five minutes. A renewable session can last 14 days. Safari and the Home Screen app may each ask you to sign in the first time. Private Browsing and clearing website data can end a session sooner. The **How to use Stash** link in the app includes the phone packing steps.
+
 ## Physical acceptance
 
 On each household phone, record its model and iOS version. Sign out, scan a prepared tag, sign in and confirm the intended box opens. Repeat while signed in, from mobile data, and with the installed Home Screen app both cold and already running. Check a second tag to catch stale destinations. Test the final QR and NFC mounting position and note required notification taps. These are physical acceptance checks, not outcomes established by desktop browser tests.
