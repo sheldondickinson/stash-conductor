@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,30 +70,38 @@ func statusProblem(s pt.Status) string {
 }
 
 func statusDetail(s pt.Status) string {
+	if reservedReport(s) {
+		return "Printer reports status 02, code 00/04. Completion is unconfirmed."
+	}
 	if problem := statusProblem(s); problem != "" {
 		return problem
 	}
 	return fmt.Sprintf("Reported tape: %d mm. No device error reported.", s.MediaWidthMM)
 }
 
-func printOutcome(result pt.JobResult, err error) (string, string) {
-	state, detail := "outcome_unknown", "Printer outcome unknown. Inspect the labels before deliberately reprinting."
+func printOutcome(result pt.JobResult, e evidence, err error) (state, detail, reason string) {
+	reason = "transfer_error"
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		reason = "transfer_timeout"
+	}
 	if result.BytesSent == 0 {
-		state, detail = "failed", "No print data sent."
-	} else if result.Completion == pt.Completed && err == nil {
-		state, detail = "completed", "Printer reported completion after this job."
-	} else if result.Completion == pt.SentUnconfirmed {
-		state, detail = "sent_unconfirmed", "Data sent. Physical completion has not been verified."
+		return "failed", "No print data sent.", reason
 	}
-	if err != nil {
-		var deviceError *pt.PrinterStatusError
-		if errors.As(err, &deviceError) {
-			detail += " " + statusProblem(deviceError.Status)
-		} else {
-			detail += " " + err.Error()
+	if result.Completion == pt.Completed && err == nil {
+		return "completed", "Printer reported completion for every page.", "printer_confirmed"
+	}
+	if e.fault {
+		return "outcome_unknown", "Printing needs inspection. " + e.err.Error(), "device_error"
+	}
+	if result.Completion == pt.SentUnconfirmed {
+		if e.reserved > 0 {
+			return "sent_unconfirmed", "All label data sent. Printer reports 02, code 00/04. Check the strip to confirm completion.", "reserved_status"
 		}
+		return "sent_unconfirmed", "All label data sent. Check the strip to confirm completion.", "confirmation_unavailable"
 	}
-	return state, detail
+	detail = fmt.Sprintf("Transmission stopped after %d of %d page payloads. Inspect the output before reprinting.", result.PagesSent, result.PagesPlanned)
+	return "outcome_unknown", detail, reason
 }
 
 // The P750W has sixteen bytes per raster line. Brother's raster reference
@@ -181,17 +190,66 @@ func preparePages(ctx context.Context, r Request, profile pt.ModelProfile, media
 	return pages, nil
 }
 
+const (
+	connectTimeout   = 5 * time.Second
+	writeTimeout     = 60 * time.Second
+	writeChunk       = 4 * 1024
+	confirmationTail = 8 * time.Second
+	readyWait        = 20 * time.Second
+)
+
 type evidence struct {
-	confirmed, polls int
-	last             pt.StatusObservation
-	err              error
+	confirmed, polls, reserved int
+	last                       pt.StatusObservation
+	fault                      bool
+	err                        error
 }
 
-// SNMP exposes a sampled status, with no job ID. Count a fresh explicit 01
-// edge at most once. Editing phase, a repeated 01, and an old completion seen
-// before submission do not acknowledge another page.
-func observe(ctx context.Context, provider pt.StatusProvider, before pt.StatusObservation, pages int) evidence {
+// On this exact model, status 02 with only the reserved 00/04 bit has also
+// occurred during physically verified prints. Keep the raw observation and
+// keep listening. It cannot confirm a page or erase a real device error.
+func reservedReport(s pt.Status) bool {
+	return s.ModelCode == 0x68 && s.Type == pt.StatusError && s.ErrorInfo1 == 0 && s.ErrorInfo2 == 4 && len(s.Errors) == 0
+}
+
+// A queued job may arrive while the printer is still finishing an earlier
+// strip. Only open the print connection after observing a clean ready state.
+func waitReady(ctx context.Context, provider pt.StatusProvider, current pt.StatusObservation, media pt.Media) (pt.StatusObservation, string) {
+	waitCtx, cancel := context.WithTimeout(ctx, readyWait)
+	defer cancel()
+	for {
+		s := current.Status
+		reserved := reservedReport(s)
+		problem := statusProblem(s)
+		switch {
+		case s.ModelCode != 0x68:
+			return current, "Unexpected printer model."
+		case !reserved && problem != "":
+			return current, problem
+		case s.Type == pt.StatusTurnedOff:
+			return current, "Printer is turned off."
+		case s.MediaKind != media.Kind || s.MediaWidthMM != media.ProtocolWidthMM:
+			return current, "Load the selected width of laminated TZe tape."
+		case s.TapeColor == 0xf0 || s.TapeColor == 0xf1 || s.TapeColor == 0xff:
+			return current, "This cassette cannot be cut with the selected label settings."
+		case !reserved && s.Phase == pt.PhaseEditing && s.PhaseNumber == 0:
+			return current, ""
+		case !reserved && s.Phase != pt.PhasePrinting:
+			return current, "Printer is not ready to receive another job."
+		}
+		next, err := provider.Next(waitCtx)
+		if err != nil {
+			return current, "Could not confirm the printer was ready for the next job."
+		}
+		current = next
+	}
+}
+
+// SNMP exposes sampled status without a job ID. A reserved report between
+// two identical completion readings does not create a second page acknowledgement.
+func observe(ctx context.Context, provider pt.StatusProvider, before pt.StatusObservation, pages int, submitted *atomic.Int32) evidence {
 	e := evidence{last: before}
+	alreadyCompleted := before.Status.Type == pt.StatusCompleted
 	for e.confirmed < pages {
 		current, err := provider.Next(ctx)
 		if err != nil {
@@ -199,23 +257,28 @@ func observe(ctx context.Context, provider pt.StatusProvider, before pt.StatusOb
 			break
 		}
 		e.polls++
+		e.last = current
 		if current.Status.ModelCode != 0x68 {
-			e.err = errors.New("status from unexpected printer")
+			e.fault, e.err = true, errors.New("Status came from an unexpected printer.")
 			break
 		}
-		previous := e.last
-		e.last = current
-		if statusProblem(current.Status) != "" {
-			e.err = &pt.PrinterStatusError{Status: current.Status}
+		if reservedReport(current.Status) {
+			e.reserved++
+			continue
+		}
+		if problem := statusProblem(current.Status); problem != "" {
+			e.fault, e.err = true, errors.New(problem)
 			break
 		}
 		if current.Status.Type == pt.StatusTurnedOff {
-			e.err = errors.New("printer turned off during printing")
+			e.fault, e.err = true, errors.New("Printer turned off during printing.")
 			break
 		}
-		if current.Status.Type == pt.StatusCompleted && previous.Status.Type != pt.StatusCompleted {
+		completed := current.Status.Type == pt.StatusCompleted
+		if completed && !alreadyCompleted && e.confirmed < int(submitted.Load()) {
 			e.confirmed++
 		}
+		alreadyCompleted = completed
 	}
 	return e
 }
@@ -228,6 +291,11 @@ type countedConnection struct {
 }
 
 func (c *countedConnection) Write(ctx context.Context, p []byte) (int, error) {
+	// Each progressing chunk gets a fresh, bounded write deadline. Never
+	// replay a chunk that timed out after transferring some of its bytes.
+	if len(p) > writeChunk {
+		p = p[:writeChunk]
+	}
 	n, err := c.Connection.Write(ctx, p)
 	c.bytes += n
 	return n, err
@@ -241,15 +309,29 @@ func send(ctx context.Context, conn pt.Connection, provider pt.StatusProvider, b
 	counted := &countedConnection{Connection: conn}
 	monitor, cancel := context.WithCancel(ctx)
 	defer cancel()
+	writeCtx, stopWrites := context.WithCancel(ctx)
+	defer stopWrites()
+	var submitted atomic.Int32
 	observations := make(chan evidence, 1)
 	var writeErr error
 	for i, page := range pages {
-		if writeErr = pt.WriteAll(ctx, counted, page); writeErr != nil {
-			break
+		start := counted.bytes
+		writeErr = pt.WriteAll(writeCtx, counted, page)
+		if counted.bytes-start == len(page) {
+			result.PagesSent++
+			submitted.Store(int32(result.PagesSent))
+			if i == 0 {
+				go func() {
+					e := observe(monitor, provider, before, len(pages), &submitted)
+					if e.fault {
+						stopWrites()
+					}
+					observations <- e
+				}()
+			}
 		}
-		result.PagesSent++
-		if i == 0 {
-			go func() { observations <- observe(monitor, provider, before, len(pages)) }()
+		if writeErr != nil {
+			break
 		}
 	}
 	// End the 9100 stream as soon as the last page has been submitted. The
@@ -261,6 +343,9 @@ func send(ctx context.Context, conn pt.Connection, provider pt.StatusProvider, b
 	}
 	if writeErr != nil {
 		cancel()
+	} else {
+		tail := time.AfterFunc(confirmationTail, cancel)
+		defer tail.Stop()
 	}
 	e := evidence{last: before}
 	if result.PagesSent > 0 {
@@ -271,9 +356,8 @@ func send(ctx context.Context, conn pt.Connection, provider pt.StatusProvider, b
 		result.Completion = pt.Indeterminate
 		return result, e, writeErr
 	}
-	var deviceErr *pt.PrinterStatusError
 	switch {
-	case errors.As(e.err, &deviceErr) || (e.last.Status.Type == pt.StatusTurnedOff):
+	case e.fault:
 		result.Completion = pt.Indeterminate
 	case e.confirmed == len(pages) && e.err == nil:
 		result.Completion = pt.Completed
@@ -281,6 +365,14 @@ func send(ctx context.Context, conn pt.Connection, provider pt.StatusProvider, b
 		result.Completion = pt.SentUnconfirmed
 	}
 	return result, e, e.err
+}
+
+// pt.DialTCP reuses NetworkConfig.Timeout for every subsequent Write.
+// The short-lived dial context bounds connection setup separately.
+func openPrintConnection(ctx context.Context, address string, port uint16) (pt.Connection, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	return pt.DialTCP(dialCtx, pt.NetworkConfig{Address: address, Port: port, Timeout: writeTimeout})
 }
 
 func main() {
@@ -350,32 +442,34 @@ func main() {
 		output(out)
 		return
 	}
-	problem := statusProblem(before.Status)
-	if problem == "" && (before.Status.Phase != pt.PhaseEditing || before.Status.PhaseNumber != 0 || before.Status.Type == pt.StatusTurnedOff) {
-		problem = "Printer is not ready to receive another job."
-	}
-	if problem == "" && (before.Status.MediaKind != media.Kind || before.Status.MediaWidthMM != media.ProtocolWidthMM) {
-		problem = "Load the selected width of laminated TZe tape."
-	}
-	if problem == "" && (before.Status.TapeColor == 0xf0 || before.Status.TapeColor == 0xf1 || before.Status.TapeColor == 0xff) {
-		problem = "This cassette cannot be cut with the selected label settings."
-	}
+	before, problem := waitReady(ctx, status, before, media)
+	out["status"] = before
 	if problem != "" {
 		out["state"], out["detail"], out["status_detail"] = "failed", "No print data sent. "+problem, problem
 		output(out)
 		return
 	}
-	conn, err := pt.DialTCP(ctx, pt.NetworkConfig{Address: c.Address, Timeout: 5 * time.Second})
+	conn, err := openPrintConnection(ctx, c.Address, 0)
 	if err != nil {
 		fail("Printer connection unavailable. No print data sent.")
 	}
 	result, e, err := send(ctx, conn, status, before, pages)
-	state, detail := printOutcome(result, err)
+	state, detail, reason := printOutcome(result, e, err)
+	diagnostics := map[string]any{
+		"BytesEncoded": result.BytesEncoded, "BytesSent": result.BytesSent, "PagesPlanned": result.PagesPlanned, "PagesSent": result.PagesSent,
+		"PagesConfirmed": result.PagesConfirmed, "Completion": result.Completion, "Polls": e.polls,
+		"StatusType": byte(e.last.Status.Type), "ErrorBytes": []int{int(e.last.Status.ErrorInfo1), int(e.last.Status.ErrorInfo2)},
+		"Reason": reason, "ReservedReports": e.reserved,
+	}
+	if e.reserved > 0 {
+		diagnostics["ReservedStatus"] = "02/00/04"
+	}
+	// Keep the original transport cause available to the private worker
+	// record. The household API projects its own message from the result.
+	if err != nil && (reason == "transfer_timeout" || reason == "transfer_error") {
+		detail += " " + err.Error()
+	}
 	out = map[string]any{"state": state, "detail": detail, "status": e.last, "status_detail": statusDetail(e.last.Status),
-		"result": map[string]any{
-			"BytesEncoded": result.BytesEncoded, "BytesSent": result.BytesSent, "PagesPlanned": result.PagesPlanned, "PagesSent": result.PagesSent,
-			"PagesConfirmed": result.PagesConfirmed, "Completion": result.Completion, "Polls": e.polls,
-			"StatusType": byte(e.last.Status.Type), "ErrorBytes": []int{int(e.last.Status.ErrorInfo1), int(e.last.Status.ErrorInfo2)},
-		}}
+		"result": diagnostics}
 	output(out)
 }

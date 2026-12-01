@@ -1,5 +1,5 @@
 // Only public, versioned shell resources. Never cache private pages, API, photos or auth.
-const CACHE = "stash-shell-v5";
+const CACHE = "stash-shell-v6";
 const FILES = [
   "/static/app.css",
   "/static/moving.css",

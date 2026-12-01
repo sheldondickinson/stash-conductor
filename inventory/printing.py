@@ -189,6 +189,82 @@ def bridge(request, *, lock_fd=None):
         }
 
 
+def printer_advice(detail):
+    # Project known diagnostics into household copy. A transport exception can
+    # contain both socket addresses, so never pass its text to the browser.
+    detail = detail.lower().replace("-", " ")
+    for pattern, advice in (
+        ("load the selected width", "Load the selected width of laminated TZe tape."),
+        ("cassette cannot be cut", "Use a cassette that supports the selected cut."),
+        ("no media", "Load a tape cassette."),
+        ("end of media", "Replace the empty tape cassette."),
+        ("wrong media", "Check the tape type and width."),
+        ("cover open", "Close the cassette cover."),
+        ("cutter jam", "Check the cutter for a jam."),
+        ("overheating", "Let the printer cool down."),
+        ("not ready", "Wait for the printer to become ready."),
+        ("confirm the printer was ready", "Wait for the printer to become ready."),
+        ("turned off", "Check the printer’s power."),
+        ("configuration", "Ask the owner to check the printer connection settings."),
+        ("not been configured", "Ask the owner to connect the printer."),
+        ("not installed", "Ask the owner to check the print service."),
+        ("unexpected printer model", "Ask the owner to check the selected printer."),
+    ):
+        if pattern in detail:
+            return advice
+    return ""
+
+
+def household_printer_status(report):
+    if not report:
+        return {"state": "unchecked", "detail": "The printer has not been checked yet."}
+    frame = report.get("status", {}).get("Status", {})
+    advice = printer_advice(report.get("detail", ""))
+    if not frame:
+        return {
+            "state": "failed",
+            "detail": advice
+            or "Could not reach the printer. Check its power and connection.",
+        }
+    errors = frame.get("Errors") or []
+    advice = advice or printer_advice(" ".join(errors))
+    prefix = f"{frame['MediaWidthMM']} mm tape. " if frame.get("MediaWidthMM") else ""
+    if advice:
+        detail = advice
+    elif (
+        frame.get("Type") in (2, "error")
+        and frame.get("ErrorInfo1", 0) == 0
+        and frame.get("ErrorInfo2") == 4
+        and not errors
+    ):
+        detail = (
+            "The printer returned a status it also reports after successful prints."
+        )
+    elif (
+        errors
+        or frame.get("Type") in (2, "error")
+        or frame.get("ErrorInfo1")
+        or frame.get("ErrorInfo2")
+    ):
+        detail = "The printer reported a problem. Check its lights and cassette."
+    elif frame.get("Type") == 4:
+        detail = "The printer reported it was turning off."
+    elif frame.get("Phase") == 1:
+        detail = "The printer reported it was printing."
+    else:
+        detail = "The printer reported no fault."
+    public_frame = {
+        key: frame[key]
+        for key in ("MediaWidthMM", "Type", "Phase", "ErrorInfo1", "ErrorInfo2")
+        if isinstance(frame.get(key), int)
+    }
+    return {
+        "state": "observed",
+        "detail": prefix + detail,
+        "status": {"Status": public_frame},
+    }
+
+
 def pdata(p):
     return {
         "name": p.name,
@@ -196,7 +272,7 @@ def pdata(p):
         "finishing": p.finishing,
         "revision": p.revision,
         "configured": Path(settings.PRINTER_CONFIG).is_file(),
-        "status": p.status,
+        "status": household_printer_status(p.status),
         "last_check": p.last_check.isoformat() if p.last_check else None,
         "print_height_mm": round(HEIGHTS[p.tape_mm] * 25.4 / 180, 2),
         "dpi": 180,
@@ -230,14 +306,134 @@ def printer(r):
     return pdata(p)
 
 
+def household_job_status(j):
+    if j.state == "queued":
+        return (
+            "Queued",
+            "Stash accepted this job. You can cancel it until sending starts.",
+        )
+    if j.state == "sending":
+        return (
+            "Sending",
+            "Stash is checking the printer, sending labels or waiting for its reply.",
+        )
+    if j.state == "held":
+        return "On hold", "Resume when you are ready to print."
+    if j.state == "cancelled":
+        return "Cancelled", "Stash cancelled this job before sending it."
+    if j.state == "completed":
+        if j.detail.startswith("Physical output confirmed by "):
+            return (
+                "Checked by household",
+                "A household member checked every physical label.",
+            )
+        return "Confirmed by printer", "The printer reported that this job finished."
+    if j.state == "failed":
+        advice = (
+            printer_advice(j.detail) or "Check the printer’s power, lights and tape."
+        )
+        return "Could not start", "No label data was sent. " + advice
+
+    result = j.result
+    size, written = result.get("BytesEncoded"), result.get("BytesSent")
+    sent, planned = result.get("PagesSent"), result.get("PagesPlanned")
+    reason = result.get("Reason")
+    raw = j.detail.lower()
+    timed_out = reason == "transfer_timeout" or any(
+        word in raw for word in ("timeout", "timed out", "deadline exceeded")
+    )
+    transfer_fault = reason in ("transfer_timeout", "transfer_error") or (
+        not reason
+        and j.state == "outcome_unknown"
+        and any(
+            word in raw
+            for word in (
+                "write tcp",
+                "close tcp",
+                "connection reset",
+                "broken pipe",
+                "reset by peer",
+            )
+        )
+    )
+    device_fault = reason == "device_error" or (
+        result.get("StatusType") in (2, "error")
+        and result.get("ErrorBytes") not in (None, [0, 4])
+    )
+    counts_known = (
+        isinstance(planned, int)
+        and isinstance(sent, int)
+        and 0 <= sent <= planned
+        and planned > 0
+    )
+    bytes_known = (
+        isinstance(size, int)
+        and isinstance(written, int)
+        and 0 <= written <= size
+        and size > 0
+    )
+    if (bytes_known and written < size) or (
+        not bytes_known and counts_known and sent < planned
+    ):
+        progress = (
+            f"Stash sent the complete data for {sent} of {planned} labels."
+            if counts_known
+            else "Stash sent only part of the job."
+        )
+        cause = (
+            "The connection timed out."
+            if timed_out
+            else "The connection was interrupted."
+        )
+        if device_fault:
+            cause = printer_advice(j.detail) or "Check the printer’s lights and tape."
+        return (
+            "Send interrupted",
+            progress + " " + cause + " Check which labels came out.",
+        )
+    if (
+        (bytes_known and written == size)
+        or (counts_known and sent == planned)
+        or j.state == "sent_unconfirmed"
+    ):
+        progress = (
+            f"Stash sent data for all {planned} labels."
+            if counts_known and planned > 1
+            else "Stash sent all the label data."
+        )
+        if device_fault or transfer_fault:
+            advice = printer_advice(j.detail) or "Check the printer’s lights and tape."
+            if transfer_fault and not device_fault:
+                advice = (
+                    "The printer connection timed out."
+                    if timed_out
+                    else "The printer connection closed with an error."
+                )
+            return (
+                "Check printer and labels",
+                progress + " " + advice + " Check which labels came out.",
+            )
+        return (
+            "Sent to printer",
+            progress
+            + " The printer did not confirm every label. If your strip is complete, you’re done.",
+        )
+    return (
+        "Check printed labels",
+        "Stash lost track of this job. Check which labels came out before printing again.",
+    )
+
+
 def jdata(j):
+    state_label, detail = household_job_status(j)
     return {
         "id": str(j.id),
         "labels": j.labels,
         "tape_mm": j.tape_mm,
         "finishing": j.finishing,
         "state": j.state,
-        "detail": j.detail,
+        "state_label": state_label,
+        "detail": detail,
         "created": j.created.isoformat(),
     }
 
@@ -422,6 +618,9 @@ def compact_result(result):
             "StatusType",
             "ErrorBytes",
             "Polls",
+            "Reason",
+            "ReservedReports",
+            "ReservedStatus",
         )
         if k in result
     }

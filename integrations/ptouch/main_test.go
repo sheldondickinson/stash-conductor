@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -11,32 +12,34 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestNoDataIsFailedAndPartialDataNeverRetries(t *testing.T) {
-	device := &pt.PrinterStatusError{Status: pt.Status{Type: pt.StatusError, ErrorInfo2: 4}}
+func TestOutcomeSeparatesTransmissionFromDeviceEvidence(t *testing.T) {
+	fault := errors.New("Printer reports cover open.")
 	for _, tc := range []struct {
-		sent       int
-		completion pt.Completion
-		want       string
+		sent          int
+		completion    pt.Completion
+		e             evidence
+		err           error
+		state, reason string
 	}{
-		{0, pt.Indeterminate, "failed"}, {1, pt.Failed, "outcome_unknown"},
-		{100, pt.SentUnconfirmed, "sent_unconfirmed"}, {100, pt.Completed, "outcome_unknown"},
+		{0, pt.Indeterminate, evidence{}, context.DeadlineExceeded, "failed", "transfer_timeout"},
+		{2, pt.Indeterminate, evidence{reserved: 3}, context.DeadlineExceeded, "outcome_unknown", "transfer_timeout"},
+		{2, pt.Indeterminate, evidence{}, io.ErrUnexpectedEOF, "outcome_unknown", "transfer_error"},
+		{4, pt.Indeterminate, evidence{fault: true, err: fault, reserved: 1}, fault, "outcome_unknown", "device_error"},
+		{4, pt.SentUnconfirmed, evidence{}, io.EOF, "sent_unconfirmed", "confirmation_unavailable"},
+		{4, pt.SentUnconfirmed, evidence{reserved: 4}, context.Canceled, "sent_unconfirmed", "reserved_status"},
+		{4, pt.Completed, evidence{reserved: 1, confirmed: 2}, nil, "completed", "printer_confirmed"},
 	} {
-		state, detail := printOutcome(pt.JobResult{BytesSent: tc.sent, Completion: tc.completion}, device)
-		if state != tc.want {
-			t.Fatalf("%+v: %s", tc, state)
+		state, _, reason := printOutcome(pt.JobResult{BytesEncoded: 4, BytesSent: tc.sent, Completion: tc.completion}, tc.e, tc.err)
+		if state != tc.state || reason != tc.reason {
+			t.Fatalf("%+v: got %s, %s", tc, state, reason)
 		}
-		if !strings.Contains(detail, "00/04") {
-			t.Fatal("Undocumented device code was hidden:", detail)
-		}
-	}
-	state, _ := printOutcome(pt.JobResult{BytesSent: 100, Completion: pt.Completed}, nil)
-	if state != "completed" {
-		t.Fatal(state)
 	}
 }
 
@@ -150,29 +153,67 @@ func frame(kind pt.StatusType, phase pt.PhaseType) pt.Status {
 }
 func TestCompletionUsesDistinctExplicitPageAcknowledgements(t *testing.T) {
 	ready, printing, done := frame(pt.StatusReply, pt.PhaseEditing), frame(pt.StatusPhaseChange, pt.PhasePrinting), frame(pt.StatusCompleted, pt.PhaseEditing)
-	fault := frame(pt.StatusError, pt.PhaseEditing)
-	fault.ErrorInfo2 = 4
+	reserved := frame(pt.StatusError, pt.PhaseEditing)
+	reserved.ErrorInfo2 = 4
+	fault := reserved
+	fault.ErrorInfo1 = 1
 	for _, tc := range []struct {
-		name      string
-		baseline  pt.Status
-		sequence  []pt.Status
-		want      int
-		deviceErr bool
+		name                      string
+		baseline                  pt.Status
+		sequence                  []pt.Status
+		sent, confirmed, reserved int
+		fault                     bool
 	}{
-		{"only idle", ready, []pt.Status{ready, ready}, 0, false},
-		{"busy then idle", ready, []pt.Status{printing, ready}, 0, false},
-		{"stale explicit", done, []pt.Status{done, done}, 0, false},
-		{"same completion persists", ready, []pt.Status{done, done, done}, 1, false},
-		{"second and third complete", ready, []pt.Status{printing, done, printing, done, ready, done}, 3, false},
-		{"unknown error", ready, []pt.Status{printing, done, fault}, 1, true},
+		{"only idle", ready, []pt.Status{ready, ready}, 3, 0, 0, false},
+		{"busy then idle", ready, []pt.Status{printing, ready}, 3, 0, 0, false},
+		{"stale explicit", done, []pt.Status{done, done}, 3, 0, 0, false},
+		{"same completion persists", ready, []pt.Status{done, done, done}, 3, 1, 0, false},
+		{"three distinct completions", ready, []pt.Status{printing, done, printing, done, ready, done}, 3, 3, 0, false},
+		{"cannot acknowledge future pages", ready, []pt.Status{done, ready, done, ready, done}, 1, 1, 0, false},
+		{"reserved persists", ready, []pt.Status{reserved, reserved, reserved}, 3, 0, 3, false},
+		{"reserved then idle", ready, []pt.Status{reserved, ready}, 3, 0, 1, false},
+		{"completion after reserved", ready, []pt.Status{reserved, done}, 3, 1, 1, false},
+		{"reserved does not rearm completion", ready, []pt.Status{done, reserved, done}, 3, 1, 1, false},
+		{"hard error after reserved", ready, []pt.Status{reserved, fault, done}, 3, 0, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := observe(context.Background(), &statusSequence{states: tc.sequence}, pt.StatusObservation{Status: tc.baseline}, 3)
-			var device *pt.PrinterStatusError
-			if r.confirmed != tc.want || errors.As(r.err, &device) != tc.deviceErr {
-				t.Fatalf("%+v", r)
+			var sent atomic.Int32
+			sent.Store(int32(tc.sent))
+			e := observe(context.Background(), &statusSequence{states: tc.sequence}, pt.StatusObservation{Status: tc.baseline}, 3, &sent)
+			if e.confirmed != tc.confirmed || e.reserved != tc.reserved || e.fault != tc.fault {
+				t.Fatalf("unexpected result %+v", e)
 			}
 		})
+	}
+}
+
+func TestPreflightRequiresFreshReadyAfterPriorBatch(t *testing.T) {
+	media, _ := pt.TZe(24)
+	ready := frame(pt.StatusReply, pt.PhaseEditing)
+	ready.MediaKind, ready.MediaWidthMM = media.Kind, media.ProtocolWidthMM
+	reserved := ready
+	reserved.Type, reserved.ErrorInfo2 = pt.StatusError, 4
+	busy := ready
+	busy.Type, busy.Phase = pt.StatusPhaseChange, pt.PhasePrinting
+	bad := reserved
+	bad.ErrorInfo1 = 1
+	for _, tc := range []struct {
+		first   pt.Status
+		next    []pt.Status
+		success bool
+		calls   int
+	}{
+		{ready, nil, true, 0},
+		{reserved, []pt.Status{busy, ready}, true, 2},
+		{busy, []pt.Status{reserved}, false, 1},
+		{bad, []pt.Status{ready}, false, 0},
+		{reserved, []pt.Status{bad, ready}, false, 1},
+	} {
+		seq := &statusSequence{states: tc.next}
+		last, problem := waitReady(context.Background(), seq, pt.StatusObservation{Status: tc.first}, media)
+		if (problem == "") != tc.success || seq.calls != tc.calls || (tc.success && last.Status.Type != pt.StatusReply) {
+			t.Fatalf("first=%v calls=%d last=%+v problem=%q", tc.first, seq.calls, last, problem)
+		}
 	}
 }
 
@@ -189,10 +230,108 @@ func (p *partialConnection) Write(context.Context, []byte) (int, error) {
 func (p *partialConnection) Close() error { p.closed = true; return nil }
 func TestPartialWriteIsNeverReplayed(t *testing.T) {
 	conn := &partialConnection{}
-	r, _, err := send(context.Background(), conn, &statusSequence{}, pt.StatusObservation{}, [][]byte{{1, 2}, {3, 4}})
-	state, _ := printOutcome(r, err)
-	if conn.writes != 1 || !conn.closed || r.BytesSent != 1 || r.PagesSent != 0 || state != "outcome_unknown" {
+	r, e, err := send(context.Background(), conn, &statusSequence{}, pt.StatusObservation{}, [][]byte{{1, 2}, {3, 4}})
+	state, _, reason := printOutcome(r, e, err)
+	if conn.writes != 1 || !conn.closed || r.BytesSent != 1 || r.PagesSent != 0 || state != "outcome_unknown" || reason != "transfer_error" {
 		t.Fatal(r, state, err)
+	}
+}
+
+func TestCompletePageAtErrorBoundaryIsCounted(t *testing.T) {
+	conn := &partialConnection{}
+	r, e, err := send(context.Background(), conn, &statusSequence{}, pt.StatusObservation{}, [][]byte{{1}, {2}})
+	state, _, _ := printOutcome(r, e, err)
+	if r.BytesSent != 1 || r.PagesSent != 1 || conn.writes != 1 || state != "outcome_unknown" {
+		t.Fatal(r, state, err)
+	}
+}
+
+type recordingConnection struct {
+	pt.Connection
+	wire   bytes.Buffer
+	closed bool
+}
+
+func (c *recordingConnection) Write(_ context.Context, p []byte) (int, error) {
+	return c.wire.Write(p)
+}
+func (c *recordingConnection) Close() error {
+	c.closed = true
+	return nil
+}
+
+type persistentReserved struct{ fakeStatus }
+
+func (p *persistentReserved) Snapshot(ctx context.Context) (pt.StatusObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return pt.StatusObservation{}, err
+	}
+	// Use the pinned decoder on a Brother frame with the sole reserved bit.
+	raw := make([]byte, pt.StatusFrameSize)
+	copy(raw, []byte{0x80, 0x20, 0x42, 0x30, 0x68})
+	raw[9], raw[18] = 4, 2
+	s, err := pt.DecodeStatus(raw, pt.ModelPTP750W)
+	return pt.StatusObservation{Status: s}, err
+}
+func TestPersistentReservedReportHasBoundedConfirmationTail(t *testing.T) {
+	t.Parallel()
+	conn := &recordingConnection{}
+	status := &pacedStatus{StatusProvider: &persistentReserved{}, interval: 500 * time.Millisecond}
+	// No job deadline: the tail itself must release this simulated job.
+	start := time.Now()
+	r, e, err := send(context.Background(), conn, status, pt.StatusObservation{}, [][]byte{{1, 2}, {3, 4}})
+	elapsed := time.Since(start)
+	state, _, reason := printOutcome(r, e, err)
+	if elapsed < confirmationTail || elapsed > confirmationTail+2*time.Second || e.reserved < 2 || e.polls != e.reserved || e.last.Status.ErrorInfo2 != 4 || r.PagesSent != 2 || r.PagesConfirmed != 0 || r.BytesSent != 4 || state != "sent_unconfirmed" || reason != "reserved_status" || !conn.closed || !bytes.Equal(conn.wire.Bytes(), []byte{1, 2, 3, 4}) {
+		t.Fatalf("after %s got %+v %+v %s %s", elapsed, r, e, state, reason)
+	}
+}
+
+// Exercise the pinned raw network transport. The simulated receiver leaves
+// its socket unread longer than the former five-second write deadline, then
+// drains and hashes a single stream. The payload is arbitrary synthetic data.
+func TestSlowTCPReceiverGetsWholeBatchOnce(t *testing.T) {
+	t.Parallel()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	page := bytes.Repeat([]byte("synthetic fixture"), 32*1024)
+	var pages [][]byte
+	expected := sha256.New()
+	for i := 0; i < 36; i++ {
+		pages = append(pages, page)
+		expected.Write(page)
+	}
+	received := make(chan []byte, 1)
+	go func() {
+		c, err := listener.AcceptTCP()
+		if err != nil {
+			received <- nil
+			return
+		}
+		defer c.Close()
+		c.SetReadDeadline(time.Now().Add(24 * time.Second))
+		<-time.After(6 * time.Second)
+		digest := sha256.New()
+		_, err = io.Copy(digest, c)
+		if err != nil {
+			received <- nil
+			return
+		}
+		received <- digest.Sum(nil)
+	}()
+	conn, err := openPrintConnection(ctx, "127.0.0.1", uint16(listener.Addr().(*net.TCPAddr).Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, e, err := send(ctx, conn, &statusSequence{}, pt.StatusObservation{}, pages)
+	state, _, _ := printOutcome(r, e, err)
+	if got := <-received; !bytes.Equal(got, expected.Sum(nil)) || r.PagesSent != 36 || r.BytesSent != r.BytesEncoded || state != "sent_unconfirmed" {
+		t.Fatalf("digest=%x result=%+v state=%s error=%v", got, r, state, err)
 	}
 }
 

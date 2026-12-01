@@ -586,8 +586,13 @@ async function printLabels(refs) {
 }
 async function printerPanel() {
   const [p, q] = await Promise.all([api("printer"), api("print-jobs")]);
+  const localTime = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
+  function printerReport(printer) {
+    const when = printer.last_check ? "Last printer check " + localTime.format(new Date(printer.last_check)) + ". " : "";
+    return when + printer.status.detail;
+  }
   modal(
-    `<h2>Brother PT-P750W</h2><p>${p.configured ? "Private printer connection configured" : "Printer connection awaits commissioning"}</p><p>24 mm is the maximum tape width. The print head is 128 dots, about 18 mm high.</p><div class="actions"><button id="printer-check">Check connection and cassette</button><button id="printer-test">Preview test label</button><button id="queue-refresh" class="secondary">Refresh</button></div><p id="printer-status" role="status">${esc(p.status.detail || (p.status.status?.Status ? "Reported tape: " + p.status.status.Status.MediaWidthMM + " mm. " + (p.status.status.Status.Errors?.length ? p.status.status.Status.Errors.join(", ").replaceAll("-", " ") : "No device error reported.") : "Connection and cassette have not been checked."))}</p>${
+    `<h2>Brother PT-P750W</h2><p>${p.configured ? "Private printer connection configured" : "Printer connection awaits commissioning"}</p><p>24 mm is the maximum tape width. The print head is 128 dots, about 18 mm high.</p><div class="actions"><button id="printer-check">Check connection and cassette</button><button id="printer-test">Preview test label</button><button id="queue-refresh" class="secondary">Refresh</button></div><p id="printer-status" role="status">${esc(printerReport(p))}</p>${
       me.owner
         ? `<form id="printer-settings"><label>TZe tape width<select name="tape_mm"><option value="24" ${p.tape_mm === 24 ? "selected" : ""}>24 mm</option><option value="18" ${p.tape_mm === 18 ? "selected" : ""}>18 mm</option></select></label><label>Cut option<select name="finishing">${[
             ["single-full", "Cut each label"],
@@ -628,9 +633,7 @@ async function printerPanel() {
     for (const label of labels) counts.set(label.code, (counts.get(label.code) || 0) + 1);
     return [...counts].map(([code, count]) => esc(code) + (count > 1 ? " × " + count : "")).join(", ");
   }
-  const stateLabels = { queued: "Accepted · queued", sending: "Sending to printer", held: "On hold",
-    sent_unconfirmed: "Sent · completion unconfirmed", outcome_unknown: "Outcome unknown",
-    completed: "Completed", confirmed: "Confirmed by household", cancelled: "Cancelled", failed: "Failed" };
+  let lastStates = new Map();
   const showJobs = (q) => {
     const serialised = JSON.stringify(q.jobs);
     if (serialised === lastRows) return;
@@ -638,7 +641,12 @@ async function printerPanel() {
     const focused = region.contains(document.activeElement)
       ? document.activeElement.dataset
       : null;
-    region.innerHTML = `${q.jobs.map((j) => `<article class="c313-card"><h3>${jobTitle(j.labels)}</h3><p><strong>${esc(stateLabels[j.state] || j.state.replaceAll("_", " "))}</strong></p><p>${esc(j.detail)}</p><small>${esc(j.created)}</small><div class="actions">${["queued", "held"].includes(j.state) ? `<button data-job="${j.id}" data-action="cancel">Cancel</button>` : ""}${j.state === "held" ? `<button data-job="${j.id}" data-action="resume">Resume</button>` : ""}${["sent_unconfirmed", "outcome_unknown"].includes(j.state) ? `<button data-job="${j.id}" data-action="confirm">I checked all labels</button>` : ""}${!["queued", "sending", "held"].includes(j.state) ? `<button data-job="${j.id}" data-action="reprint" data-label-count="${new Set(j.labels.map((label) => label.ref || label.url)).size}">Reprint deliberately</button>` : ""}</div></article>`).join("") || "<p>No jobs yet.</p>"}`;
+    region.innerHTML = `${q.jobs.map((j) => `<article class="c313-card"><h3>${jobTitle(j.labels)}</h3><p><strong>${esc(j.state_label)}</strong></p><p>${esc(j.detail)}</p><small><time datetime="${esc(j.created)}">${esc(localTime.format(new Date(j.created)))}</time></small><div class="actions">${["queued", "held"].includes(j.state) ? `<button data-job="${j.id}" data-action="cancel">Cancel</button>` : ""}${j.state === "held" ? `<button data-job="${j.id}" data-action="resume">Resume</button>` : ""}${["sent_unconfirmed", "outcome_unknown"].includes(j.state) ? `<button data-job="${j.id}" data-action="confirm">I checked all labels</button>` : ""}${!["queued", "sending", "held"].includes(j.state) ? `<button data-job="${j.id}" data-action="reprint" data-label-count="${new Set(j.labels.map((label) => label.ref || label.url)).size}">Reprint deliberately</button>` : ""}</div></article>`).join("") || "<p>No jobs yet.</p>"}`;
+    const changed = q.jobs.find((j) => lastStates.get(j.id) !== j.state);
+    if (lastStates.size && changed) {
+      $("#queue-live").textContent = (changed.labels[0]?.code || "Print job") + " · " + changed.state_label;
+    }
+    lastStates = new Map(q.jobs.map((j) => [j.id, j.state]));
     if (focused?.job) {
       const button = [...region.querySelectorAll("[data-job]")].find(
         (b) =>
@@ -706,13 +714,17 @@ async function printerPanel() {
       ]);
       if (!dialog.open || !region.isConnected || acting) return;
       showJobs(latest);
-      if (printer.status.detail)
-        $("#printer-status").textContent = printer.status.detail;
-      $("#queue-live").textContent =
-        "Queue updated " + new Date().toLocaleTimeString("en-AU") + ".";
+      const report = printerReport(printer);
+      if ($("#printer-status").textContent !== report) $("#printer-status").textContent = report;
+      if ($("#queue-live").dataset.paused) {
+        $("#queue-live").textContent = "Queue updates resumed.";
+        delete $("#queue-live").dataset.paused;
+      }
     } catch (e) {
-      if (region.isConnected)
-        $("#queue-live").textContent = "Queue updates paused. " + e.message;
+      if (region.isConnected && !$("#queue-live").dataset.paused) {
+        $("#queue-live").textContent = "Queue updates paused. Use Refresh to check again.";
+        $("#queue-live").dataset.paused = "true";
+      }
       if ([401, 403, 409].includes(e.status)) clearInterval(timer);
     } finally {
       busy = false;

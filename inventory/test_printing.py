@@ -14,7 +14,7 @@ from pypdf import PdfReader
 
 from .api import Problem
 from .models import Container, Printer, PrintJob, Tag, TagBatch
-from .printing import definition, enqueue, png, printer_lock, work_once
+from .printing import compact_result, definition, enqueue, png, printer_lock, work_once
 
 
 class HouseholdPrintTests(TestCase):
@@ -251,3 +251,133 @@ class HouseholdPrintTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.state, "sending")
         self.assertFalse(job.archived)
+
+    def test_queue_explains_transport_separately_from_physical_output(self):
+        job = enqueue(self.user, [definition("test")] * 6, "transport")
+        error = "write tcp 192.0.2.1:42123->192.0.2.2:9100: i/o timeout"
+        counts = {
+            "PagesPlanned": 6,
+            "BytesEncoded": 3300,
+            "PagesConfirmed": 0,
+            "StatusType": 2,
+            "ErrorBytes": [0, 4],
+        }
+        for state, raw, evidence, heading, words in (
+            (
+                "outcome_unknown",
+                error,
+                {"BytesSent": 2800, "PagesSent": 5},
+                "Send interrupted",
+                "complete data for 5 of 6 labels",
+            ),
+            (
+                "outcome_unknown",
+                error,
+                {"BytesSent": 40, "PagesSent": 0},
+                "Send interrupted",
+                "complete data for 0 of 6 labels",
+            ),
+            (
+                "outcome_unknown",
+                "",
+                {"BytesSent": 3300, "PagesSent": 6},
+                "Sent to printer",
+                "sent data for all 6 labels",
+            ),
+            (
+                "outcome_unknown",
+                "write tcp 192.0.2.2:9100: connection reset by peer",
+                {"BytesSent": 3300, "PagesSent": 6},
+                "Check printer and labels",
+                "connection closed with an error",
+            ),
+            (
+                "outcome_unknown",
+                "",
+                {"BytesSent": 3300, "PagesSent": 6, "Reason": "transfer_timeout"},
+                "Check printer and labels",
+                "connection timed out",
+            ),
+            (
+                "sent_unconfirmed",
+                "",
+                {"BytesSent": 3300, "PagesSent": 6, "Reason": "reserved_status"},
+                "Sent to printer",
+                "did not confirm",
+            ),
+            (
+                "outcome_unknown",
+                "cover open",
+                {"BytesSent": 3300, "PagesSent": 6, "Reason": "device_error"},
+                "Check printer and labels",
+                "Close the cassette cover",
+            ),
+            (
+                "failed",
+                "Load the selected width of laminated TZe tape.",
+                {},
+                "Could not start",
+                "Load the selected width",
+            ),
+            (
+                "completed",
+                "Physical output confirmed by Packer",
+                {},
+                "Checked by household",
+                "checked every physical label",
+            ),
+            (
+                "completed",
+                "Printer reported completion after this job.",
+                {"PagesConfirmed": 6},
+                "Confirmed by printer",
+                "printer reported",
+            ),
+        ):
+            with self.subTest(state=state, evidence=evidence):
+                PrintJob.objects.filter(pk=job.pk).update(
+                    state=state, detail=raw, result={**counts, **evidence}
+                )
+                data = self.client.get("/api/print-jobs").json()["jobs"][0]
+                self.assertEqual(data["state_label"], heading)
+                self.assertIn(words, data["detail"])
+                self.assertNotIn("192.0.2.", json.dumps(data))
+                if raw == error:
+                    self.assertIn("timed out", data["detail"])
+                job.refresh_from_db()
+                self.assertEqual(job.detail, raw)
+        PrintJob.objects.filter(pk=job.pk).update(
+            state="outcome_unknown", result={}, detail=error
+        )
+        data = self.client.get("/api/print-jobs").json()["jobs"][0]
+        self.assertIn("lost track", data["detail"])
+        self.assertNotIn("192.0.2.", json.dumps(data))
+
+    def test_printer_report_separates_reserved_sample_from_actionable_fault(self):
+        printer, _ = Printer.objects.get_or_create(pk=1)
+        frame = {"MediaWidthMM": 24, "Type": 2, "ErrorInfo1": 0, "ErrorInfo2": 4}
+        for sample, words in (
+            (frame, "also reports after successful prints"),
+            (
+                {**frame, "ErrorInfo2": 16, "Errors": ["cover-open"]},
+                "Close the cassette cover",
+            ),
+            ({**frame, "ErrorInfo1": 1, "ErrorInfo2": 4}, "reported a problem"),
+            ({**frame, "Type": 0, "ErrorInfo2": 0}, "reported no fault"),
+            ({}, "Could not reach"),
+        ):
+            with self.subTest(sample=sample):
+                printer.status = {
+                    "detail": "read tcp 192.0.2.1:9100: timeout",
+                    "status": {"Status": sample},
+                }
+                printer.save()
+                data = self.client.get("/api/printer").json()
+                self.assertIn(words, data["status"]["detail"])
+                self.assertNotIn("192.0.2.", json.dumps(data))
+        diagnostic = {
+            "Reason": "reserved_status",
+            "ReservedStatus": "02/00/04",
+            "ReservedReports": 8,
+        }
+        self.assertEqual(compact_result(diagnostic), diagnostic)
