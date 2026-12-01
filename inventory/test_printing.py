@@ -320,6 +320,30 @@ class HouseholdPrintTests(TestCase):
                 "Load the selected width",
             ),
             (
+                "outcome_unknown",
+                "",
+                {
+                    "BytesSent": 3300,
+                    "PagesSent": 6,
+                    "StatusType": "turned-off",
+                    "ErrorBytes": [0, 0],
+                },
+                "Check printer and labels",
+                "Check the printer’s power",
+            ),
+            (
+                "outcome_unknown",
+                "",
+                {
+                    "BytesSent": 3300,
+                    "PagesSent": 6,
+                    "StatusType": 4,
+                    "ErrorBytes": [0, 0],
+                },
+                "Check printer and labels",
+                "Check the printer’s power",
+            ),
+            (
                 "completed",
                 "Physical output confirmed by Packer",
                 {},
@@ -364,6 +388,10 @@ class HouseholdPrintTests(TestCase):
             ),
             ({**frame, "ErrorInfo1": 1, "ErrorInfo2": 4}, "reported a problem"),
             ({**frame, "Type": 0, "ErrorInfo2": 0}, "reported no fault"),
+            ({"Type": 4, "Phase": 0}, "turning off"),
+            ({"Type": "turned-off", "Phase": "editing"}, "turning off"),
+            ({"Type": 6, "Phase": 1}, "was printing"),
+            ({"Type": "phase-change", "Phase": "printing"}, "was printing"),
             ({}, "Could not reach"),
         ):
             with self.subTest(sample=sample):
@@ -375,6 +403,10 @@ class HouseholdPrintTests(TestCase):
                 data = self.client.get("/api/printer").json()
                 self.assertIn(words, data["status"]["detail"])
                 self.assertNotIn("192.0.2.", json.dumps(data))
+                if "Phase" in sample:
+                    public = data["status"]["status"]["Status"]
+                    self.assertEqual(public["Type"], sample["Type"])
+                    self.assertEqual(public["Phase"], sample["Phase"])
         diagnostic = {
             "Reason": "reserved_status",
             "ReservedStatus": "02/00/04",

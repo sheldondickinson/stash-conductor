@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -307,6 +308,7 @@ func send(ctx context.Context, conn pt.Connection, provider pt.StatusProvider, b
 		result.BytesEncoded += len(page)
 	}
 	counted := &countedConnection{Connection: conn}
+	closeStream := sync.OnceValue(conn.Close)
 	monitor, cancel := context.WithCancel(ctx)
 	defer cancel()
 	writeCtx, stopWrites := context.WithCancel(ctx)
@@ -325,6 +327,9 @@ func send(ctx context.Context, conn pt.Connection, provider pt.StatusProvider, b
 					e := observe(monitor, provider, before, len(pages), &submitted)
 					if e.fault {
 						stopWrites()
+						// Closing TCP unblocks a Write already waiting in the kernel.
+						// Bytes it accepted before closure still count as submitted.
+						closeStream()
 					}
 					observations <- e
 				}()
@@ -336,7 +341,7 @@ func send(ctx context.Context, conn pt.Connection, provider pt.StatusProvider, b
 	}
 	// End the 9100 stream as soon as the last page has been submitted. The
 	// independent SNMP monitor can keep running after the TCP port is closed.
-	closeErr := conn.Close()
+	closeErr := closeStream()
 	result.BytesSent = counted.bytes
 	if writeErr == nil {
 		writeErr = closeErr

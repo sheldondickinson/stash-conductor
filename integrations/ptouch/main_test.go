@@ -246,6 +246,76 @@ func TestCompletePageAtErrorBoundaryIsCounted(t *testing.T) {
 	}
 }
 
+// Model a second socket write that has accepted a prefix and cannot observe
+// context cancellation from inside the kernel. Only Close unblocks it.
+type blockedWriteConnection struct {
+	pt.Connection
+	blocked chan struct{}
+	closed  chan struct{}
+	closes  atomic.Int32
+	writes  int
+}
+
+func (c *blockedWriteConnection) Write(_ context.Context, p []byte) (int, error) {
+	c.writes++
+	if c.writes == 1 {
+		return len(p), nil
+	}
+	close(c.blocked)
+	select {
+	case <-c.closed:
+		return 1, net.ErrClosed
+	case <-time.After(2 * time.Second):
+		return 0, errors.New("blocked write was not interrupted")
+	}
+}
+
+func (c *blockedWriteConnection) Close() error {
+	if c.closes.Add(1) == 1 {
+		close(c.closed)
+	}
+	return nil
+}
+
+type coverOpenAfter struct {
+	fakeStatus
+	after <-chan struct{}
+}
+
+func (p *coverOpenAfter) Next(ctx context.Context) (pt.StatusObservation, error) {
+	select {
+	case <-p.after:
+		s := frame(pt.StatusError, pt.PhasePrinting)
+		s.ErrorInfo2 = 0x10
+		s.Errors = []pt.PrinterError{pt.ErrorCoverOpen}
+		return pt.StatusObservation{Status: s}, nil
+	case <-ctx.Done():
+		return pt.StatusObservation{}, ctx.Err()
+	}
+}
+
+func TestHardFaultClosesStreamOnceDuringOrAfterSend(t *testing.T) {
+	for _, partial := range []bool{true, false} {
+		conn := &blockedWriteConnection{blocked: make(chan struct{}), closed: make(chan struct{})}
+		pages := [][]byte{{1, 2}}
+		trigger, wantBytes, wantWrites := conn.closed, 2, 1
+		if partial {
+			// Wait for page two to block before reporting the fault.
+			trigger, wantBytes, wantWrites = conn.blocked, 3, 2
+			pages = append(pages, []byte{3, 4}, []byte{5, 6})
+		}
+		status := &coverOpenAfter{after: trigger}
+		r, e, err := send(context.Background(), conn, status, pt.StatusObservation{}, pages)
+		state, detail, reason := printOutcome(r, e, err)
+		if partial && !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("blocked write returned %v", err)
+		}
+		if conn.closes.Load() != 1 || conn.writes != wantWrites || r.BytesSent != wantBytes || r.PagesSent != 1 || r.PagesConfirmed != 0 || state != "outcome_unknown" || reason != "device_error" || !strings.Contains(detail, "cover open") {
+			t.Fatalf("partial=%v closes=%d writes=%d result=%+v state=%s reason=%s detail=%s", partial, conn.closes.Load(), conn.writes, r, state, reason, detail)
+		}
+	}
+}
+
 type recordingConnection struct {
 	pt.Connection
 	wire   bytes.Buffer

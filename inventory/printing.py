@@ -247,9 +247,9 @@ def household_printer_status(report):
         or frame.get("ErrorInfo2")
     ):
         detail = "The printer reported a problem. Check its lights and cassette."
-    elif frame.get("Type") == 4:
+    elif frame.get("Type") in (4, "turned-off"):
         detail = "The printer reported it was turning off."
-    elif frame.get("Phase") == 1:
+    elif frame.get("Phase") in (1, "printing"):
         detail = "The printer reported it was printing."
     else:
         detail = "The printer reported no fault."
@@ -258,6 +258,18 @@ def household_printer_status(report):
         for key in ("MediaWidthMM", "Type", "Phase", "ErrorInfo1", "ErrorInfo2")
         if isinstance(frame.get(key), int)
     }
+    if frame.get("Type") in (
+        "reply",
+        "completed",
+        "error",
+        "exit-if",
+        "turned-off",
+        "notification",
+        "phase-change",
+    ):
+        public_frame["Type"] = frame["Type"]
+    if frame.get("Phase") in ("editing", "printing"):
+        public_frame["Phase"] = frame["Phase"]
     return {
         "state": "observed",
         "detail": prefix + detail,
@@ -356,9 +368,20 @@ def household_job_status(j):
             )
         )
     )
-    device_fault = reason == "device_error" or (
-        result.get("StatusType") in (2, "error")
-        and result.get("ErrorBytes") not in (None, [0, 4])
+    status_type = result.get("StatusType")
+    power_off = status_type in (4, "turned-off")
+    device_fault = (
+        power_off
+        or reason == "device_error"
+        or (
+            status_type in (2, "error")
+            and result.get("ErrorBytes") not in (None, [0, 4])
+        )
+    )
+    device_advice = (
+        "Check the printer’s power."
+        if power_off
+        else printer_advice(j.detail) or "Check the printer’s lights and tape."
     )
     counts_known = (
         isinstance(planned, int)
@@ -386,7 +409,7 @@ def household_job_status(j):
             else "The connection was interrupted."
         )
         if device_fault:
-            cause = printer_advice(j.detail) or "Check the printer’s lights and tape."
+            cause = device_advice
         return (
             "Send interrupted",
             progress + " " + cause + " Check which labels came out.",
@@ -402,7 +425,7 @@ def household_job_status(j):
             else "Stash sent all the label data."
         )
         if device_fault or transfer_fault:
-            advice = printer_advice(j.detail) or "Check the printer’s lights and tape."
+            advice = device_advice
             if transfer_fault and not device_fault:
                 advice = (
                     "The printer connection timed out."
