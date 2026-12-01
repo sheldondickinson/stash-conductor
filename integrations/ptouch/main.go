@@ -95,9 +95,19 @@ func printOutcome(result pt.JobResult, err error) (string, string) {
 	return state, detail
 }
 
-// Prepare each page using the pinned model's pin layout, raster encoder and
-// page controls. Brother documents auto + half cut together for a finished
-// strip; the upstream batch preset sets only half cut.
+// The P750W has sixteen bytes per raster line. Brother's raster reference
+// section 4 requires an entire literal line if PackBits would exceed 16
+// bytes, even when the mixed encoding fits in a legal 17-byte G record.
+func encodeP750WLine(line []byte) []byte {
+	cmd := pt.EncodeRasterLine(line, pt.CompressionPackBits)
+	if len(cmd) > 3+len(line) {
+		return append([]byte{'G', 17, 0, 15}, line...)
+	}
+	return cmd
+}
+
+// Brother’s P750W driver capture uses identical cutter options on every
+// page of a half-cut strip. FF links pages and only the final 1A feeds.
 func preparePages(ctx context.Context, r Request, profile pt.ModelProfile, media pt.Media) ([][]byte, error) {
 	if r.Finishing != "batch-half" && r.Finishing != "single-full" && r.Finishing != "single-half" {
 		return nil, errors.New("unsupported cut option")
@@ -139,9 +149,8 @@ func preparePages(ctx context.Context, r Request, profile pt.ModelProfile, media
 		opts := pt.PageOptions{MarginMM: 2, Compression: pt.CompressionPackBits}
 		switch r.Finishing {
 		case "batch-half":
-			opts.AutoCut, opts.HalfCut = true, len(r.Images) > 1
-			opts.Chain = !last
-			opts.PageCountCut = 1
+			opts.AutoCut, opts.PageCountCut = true, 1
+			opts.HalfCut = len(r.Images) > 1
 		case "single-full":
 			opts.AutoCut, opts.PageCountCut = true, 1
 		case "single-half":
@@ -157,7 +166,7 @@ func preparePages(ctx context.Context, r Request, profile pt.ModelProfile, media
 		}
 		page.Write(header)
 		for _, line := range lines {
-			page.Write(pt.EncodeRasterLine(line, pt.CompressionPackBits))
+			page.Write(encodeP750WLine(line))
 		}
 		if last {
 			page.WriteByte(0x1a)
