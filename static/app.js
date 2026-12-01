@@ -20,6 +20,8 @@ let me,
   db,
   currentDraft = null,
   sending = false,
+  uploadingDraftId = null,
+  flushRequested = false,
   selected = new Set(),
   stream = null;
 const statusNames = {
@@ -43,29 +45,41 @@ function notice(message, error = false) {
   $("#notice").className = error ? "error" : "";
 }
 async function api(path, data, key) {
-  const r = await fetch("/api/" + path, {
-    method: data ? "POST" : "GET",
-    credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      "X-CSRFToken": me?.csrf || "",
-      "X-Stash-User": me ? String(me.id) : "",
-      "Idempotency-Key": key || crypto.randomUUID(),
-    },
-    ...(data ? { body: JSON.stringify(data) } : {}),
-  });
-  let out = await r.json();
+  let r;
+  try {
+    r = await fetch("/api/" + path, {
+      method: data ? "POST" : "GET",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRFToken": me?.csrf || "",
+        "X-Stash-User": me ? String(me.id) : "",
+        "Idempotency-Key": key || crypto.randomUUID(),
+      },
+      ...(data ? { body: JSON.stringify(data) } : {}),
+    });
+  } catch {
+    throw Error("The connection to Stash was interrupted.");
+  }
+  const out = await r.json().catch(() => null);
   if (!r.ok) {
     if (r.status === 401) {
       notice(
         "Sign in again to save. Pending drafts remain on this device.",
         true,
       );
+      const signin = document.createElement("a");
+      signin.href = "/auth/login?next=" + encodeURIComponent(location.pathname + location.search);
+      signin.textContent = "Sign in";
+      $("#notice").append(" ", signin);
     }
-    const error = Error(out.error || "Request failed");
+    const fallback = r.status === 413 ? "The upload service rejected the size of this request." :
+      r.status === 401 ? "Sign in again to continue." : "Stash could not complete the request.";
+    const error = Error(out?.error || fallback + " (HTTP " + r.status + ")");
     error.status = r.status;
     throw error;
   }
+  if (out === null) throw Error("Stash did not return a confirmation.");
   return out;
 }
 function openDB() {
@@ -81,16 +95,40 @@ function store(method, arg) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(
       "drafts",
-      method === "getAll" ? "readonly" : "readwrite",
+      method === "get" ? "readonly" : "readwrite",
     );
     const q = tx.objectStore("drafts")[method](arg);
     tx.oncomplete = () => resolve(q.result);
     tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || Error("Device storage was interrupted."));
   });
 }
-const drafts = async () =>
-  (await store("getAll")).filter((d) => d.namespace === me.namespace);
+// Version 1 contains full-resolution data URLs, including previous captures.
+// Never materialise the entire household photo roll just to list or retry it.
+function draftSummaries() {
+  return new Promise((resolve, reject) => {
+    const summaries = [];
+    const tx = db.transaction("drafts", "readonly");
+    const request = tx.objectStore("drafts").openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      const d = cursor.value;
+      if (d.namespace === me.namespace) summaries.push({
+        id: d.id, kind: d.kind, state: d.state, created: d.created, container_id: d.container_id,
+        title: d.title, error: d.error, event: d.event, hasPhoto: Boolean(d.photo || d.serverPhoto),
+        serverPhoto: d.serverPhoto,
+      });
+      cursor.continue();
+    };
+    tx.oncomplete = () => resolve(summaries);
+    tx.onabort = () => reject(tx.error || Error("Device storage was interrupted."));
+  });
+}
+async function readDraft(id) {
+  const d = await store("get", id);
+  return d?.namespace === me.namespace ? d : null;
+}
 function tub(id) {
   return tubs.find((c) => c.id === id);
 }
@@ -108,14 +146,19 @@ function modal(html) {
 function nav(t) {
   notice("");
   tab = t;
-  document
-    .querySelectorAll("[data-tab]")
-    .forEach((b) => b.classList.toggle("active", b.dataset.tab === t));
-  render();
+  const navTab = t === "box" ? "packing" : t;
+  document.querySelectorAll("[data-tab]").forEach((button) => {
+    const current = button.dataset.tab === navTab;
+    button.classList.toggle("active", current);
+    if (current) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+  return render();
 }
 async function refresh() {
   const [c, i] = await Promise.all([api("containers"), api("items")]);
   tubs = c.containers;
+  packingChoices = c.packing_choices || null;
   items = i.items;
 }
 function header(kicker, title, subtitle) {
@@ -127,7 +170,7 @@ function empty() {
 function itemCard(i) {
   let c = tub(i.container_id),
     last = tub(i.last_container_id);
-  return `<article class="card"><button class="open-item" data-item="${i.id}">${i.photo ? `<img class="item-photo" loading="lazy" src="${thumb(i.photo)}" alt="${esc(i.title)}">` : '<div class="placeholder" aria-hidden="true">▤</div>'}<div class="card-content"><span class="badge ${i.status === "stored" ? "" : "warning"}">${esc(statusNames[i.status])}</span><h3>${esc(i.title)}</h3><p class="location">${c ? esc(c.code + " · " + (c.effective_location || c.location || "Location not set")) : last ? "Last in " + esc(last.code) : "No confirmed location"}</p><small>${i.quantity === null ? "Quantity unknown" : i.quantity + " " + esc(i.unit)}</small></div></button><label class="check card-content"><input type="checkbox" data-select="${i.id}" ${selected.has(i.id) ? "checked" : ""}> Select</label></article>`;
+  return `<article class="card"><button class="open-item" data-item="${i.id}">${i.photo ? `<img class="item-photo" loading="lazy" src="${thumb(i.photo)}" alt="${esc(i.title)}">` : '<div class="placeholder" aria-hidden="true">▤</div>'}<div class="card-content"><span class="badge ${i.status === "stored" ? "" : "warning"}">${esc(statusNames[i.status])}</span><h3>${esc(i.title)}</h3><p class="location">${c ? esc(boxLabel(c) + " · " + designationNames[c.designation] + " · " + (c.effective_location || c.location || "Location not set")) : last ? "Last in " + esc(last.code) : "No confirmed location"}</p><small>${i.quantity === null ? "Quantity unknown" : i.quantity + " " + esc(i.unit)}</small></div></button><label class="check card-content"><input type="checkbox" data-select="${i.id}" ${selected.has(i.id) ? "checked" : ""}> Select</label></article>`;
 }
 function bindCards() {
   document
@@ -161,48 +204,43 @@ function renderSelection() {
 function render() {
   if (!me) return;
   $("#view").ariaBusy = "false";
+  if (tab === "box") return renderBox().catch((error) => notice(error.message, true));
+  if (tab === "help") return renderHouseholdHelp();
   if (tab === "find") renderFind();
-  else if (tab === "add") renderAdd();
+  else if (tab === "add") return renderAdd();
   else if (tab === "packing")
-    renderPacking().catch((e) => notice(e.message, true));
+    return renderPacking().catch((e) => notice(e.message, true));
   else renderContainers();
 }
 function renderFind() {
-  $("#view").innerHTML =
-    header(
-      "Room to make things",
-      "Put it anywhere.<br>Find it when you need it.",
-      "Your shared workshop memory, one small tidy at a time.",
-    ) +
-    `<div class="searchbox"><input id="search" type="search" placeholder="Try ‘blue board’ or ‘bag of screws’" aria-label="Search inventory" autocomplete="off"></div><div class="section-head"><h2>Your stash</h2><span id="result-count" class="muted">${items.length} records</span></div><div id="box-search-results" class="grid"></div><div id="selection"></div><div id="results" class="grid">${items.map(itemCard).join("")}</div>${!items.length && !tubs.length ? empty() : ""}`;
-  bindCards();
-  renderSelection();
-  if ($("#empty-start"))
-    $("#empty-start").onclick = () => (tubs.length ? nav("add") : newTub());
-  const boxResults = (query) => {
-    const terms = query.trim().toLocaleLowerCase().split(/\s+/);
-    const boxes = tubs.filter((c) => terms.every((term) => [c.code, c.name, c.effective_location, c.destination].join(" ").toLocaleLowerCase().includes(term)));
-    $("#box-search-results").innerHTML = boxes.map((c) => `<article class="card"><h3>${esc(c.name || "Box")} · ${esc(c.code)}</h3><p>${esc(c.effective_location || "Location not set")}</p><button data-search-box="${c.id}" class="secondary full">Open box</button></article>`).join("");
-    document.querySelectorAll("[data-search-box]").forEach((button) => button.onclick = guard(() => boxEditor(button.dataset.searchBox)));
-    return boxes.length;
+  $("#view").innerHTML = `<h1>Find packed items</h1>
+    <div class="pack-filters"><label>Search inventory<input id="search" type="search" placeholder="Item, box, category or room" autocomplete="off"></label>
+    ${designationSelect("designation-filter", designationFilter, true)}</div>
+    <p id="result-count" role="status"></p><h2>Boxes</h2><div id="box-search-results" class="grid"></div>
+    <h2>Items</h2><div id="selection"></div><div id="results" class="grid"></div>
+    ${!items.length && !tubs.length ? empty() : ""}`;
+  if ($("#empty-start")) $("#empty-start").onclick = newTub;
+  const input = $("#search");
+  let timer, version = 0;
+  const search = async () => {
+    const current = ++version;
+    const query = input.value.trim();
+    const terms = query.toLocaleLowerCase().split(/\s+/);
+    const boxes = tubs.filter((c) => (!designationFilter || c.designation === designationFilter) &&
+      terms.every((term) => [c.code, boxName(c), c.title, c.category, c.description, c.effective_location,
+        c.location, c.current_room, c.future_room, ...(c.tag_codes || [])].join(" ").toLocaleLowerCase().includes(term)));
+    const params = new URLSearchParams({q: query, designation: designationFilter});
+    const matching = (query || designationFilter) ? (await api("items?" + params)).items : items;
+    if (version !== current || !input.isConnected || input.value.trim() !== query) return;
+    $("#box-search-results").innerHTML = boxes.map((box) => boxCard(box)).join("") || "<p>No matching boxes.</p>";
+    $("#results").innerHTML = matching.map(itemCard).join("") || "<p>No matching items.</p>";
+    $("#result-count").textContent = boxes.length + (boxes.length === 1 ? " box · " : " boxes · ") + matching.length + (matching.length === 1 ? " item" : " items");
+    bindCards();
+    renderSelection();
   };
-  boxResults("");
-  let timer;
-  $("#search").oninput = () => {
-    clearTimeout(timer);
-    const q = $("#search").value;
-    timer = setTimeout(async () => {
-      try {
-        const out = await api("items?q=" + encodeURIComponent(q));
-        if ($("#search")?.value !== q) return;
-        $("#results").innerHTML = out.items.map(itemCard).join("");
-        $("#result-count").textContent = out.items.length + boxResults(q) + " results";
-        bindCards();
-      } catch (e) {
-        notice(e.message, true);
-      }
-    }, 180);
-  };
+  input.oninput = () => { clearTimeout(timer); timer = setTimeout(guard(search), 150); };
+  bindDesignation(guard(search));
+  guard(search)();
 }
 function tubOptions(chosen) {
   return (
@@ -210,7 +248,7 @@ function tubOptions(chosen) {
     tubs
       .map(
         (c) =>
-          `<option value="${c.id}" ${chosen === c.id ? "selected" : ""}>${esc(c.code + " · " + (c.name || c.location || "Tub"))}</option>`,
+          `<option value="${c.id}" ${chosen === c.id ? "selected" : ""}>${esc(boxLabel(c) + " · " + designationNames[c.designation])}</option>`,
       )
       .join("")
   );
@@ -239,16 +277,18 @@ async function renderAdd() {
   renderDrafts();
 }
 async function captureForm() {
+  const area = $("#capture-area");
+  if (!area) return;
   const c = tub(active);
   if (!c) {
     $("#capture-area").innerHTML =
       '<p class="muted">Select or scan a tub to start. Your saved drafts keep their original tub.</p>';
     return;
   }
-  const all = (await drafts()).filter((d) => !d.kind);
-  currentDraft = all.find(
-    (d) => d.container_id === active && d.state === "editing",
-  ) || {
+  const editing = (await draftSummaries()).find((d) => !d.kind && d.container_id === c.id && d.state === "editing");
+  const previous = editing && await readDraft(editing.id);
+  if (!area.isConnected || active !== c.id) return;
+  currentDraft = previous?.state === "editing" ? previous : {
     id: crypto.randomUUID(),
     namespace: me.namespace,
     container_id: active,
@@ -257,35 +297,42 @@ async function captureForm() {
     state: "editing",
     created: Date.now(),
   };
-  $("#capture-area").innerHTML =
-    `<div class="tub-banner"><div><small>Adding to</small><br><strong>${esc(c.name)} · ${esc(c.code)}</strong><button id="capture-box-location" class="secondary">Set location or box photo</button></div><span>${esc(c.effective_location || c.location || c.name || "Your selected tub")}</span></div><form id="capture-form" class="capture-form"><label class="photo-input">📷 Take a photo or choose one<input id="photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></label><div id="photo-preview">${currentDraft.photo ? `<img class="preview" src="${currentDraft.photo}" alt="Pending capture">` : ""}</div><label>A rough description is plenty<textarea id="description" placeholder="Mixed cables, little blue board…">${esc(currentDraft.title)}</textarea></label><label>Quantity, if known<input id="capture-quantity" type="number" min="1" value="${currentDraft.quantity || ""}"></label><p class="muted"><small>Use your keyboard microphone to dictate. No category or count needed.</small></p><button class="orange full" id="save-next">Save & next →</button><small id="draft-state">${currentDraft.title || currentDraft.photo ? "Draft retained on this device" : "Photo or words — either is enough."}</small></form>`;
-  $("#capture-box-location").onclick = guard(() => boxEditor(c.id));
+  area.innerHTML = `<form id="capture-form" class="capture-form">
+    <label>Item description<input id="description" maxlength="240" placeholder="e.g. Blue mixing bowl" value="${esc(currentDraft.title)}"></label>
+    <details ${currentDraft.photo || currentDraft.quantity ? "open" : ""}><summary>Add photo or quantity</summary>
+      <label>Photo (optional)<input id="photo" type="file" accept="image/jpeg,image/png,image/webp"></label>
+      <div id="photo-preview">${currentDraft.photo ? `<img class="preview" src="${currentDraft.photo}" alt="Pending item photo">` : ""}</div>
+      <label>Quantity (optional)<input id="capture-quantity" type="number" min="1" value="${currentDraft.quantity || ""}"></label>
+    </details>
+    <button class="primary" id="save-next">Add item</button>
+    <small id="draft-state" role="status">${currentDraft.title || currentDraft.photo ? "Draft retained on this device" : ""}</small></form>`;
   const draft = currentDraft;
+  const save = area.querySelector("#save-next");
+  const preview = area.querySelector("#photo-preview");
   $("#capture-quantity").oninput = async () => {
+    if (draft.state !== "editing") return;
     draft.quantity = Number($("#capture-quantity").value) || null;
     await persist(draft);
   };
   $("#description").oninput = async () => {
+    if (draft.state !== "editing") return;
     draft.title = $("#description").value;
     await persist(draft);
   };
   $("#photo").onchange = async () => {
-    let file = $("#photo").files[0];
+    const input = area.querySelector("#photo");
+    const file = input.files[0];
     if (!file) return;
     if (file.size > 20 * 1024 * 1024) {
       notice("Please use a photo under 20 MB.", true);
       return;
     }
-    $("#save-next").disabled = true;
+    input.disabled = true;
+    save.disabled = true;
     try {
-      draft.photo = await new Promise((resolve, reject) => {
-        let fr = new FileReader();
-        fr.onload = () => resolve(fr.result);
-        fr.onerror = reject;
-        fr.readAsDataURL(file);
-      });
-      await persist(draft);
-      $("#photo-preview").innerHTML =
+      draft.photo = await fileData(file);
+      if (!(await persist(draft))) return;
+      preview.innerHTML =
         `<img class="preview" src="${draft.photo}" alt="Pending capture">`;
     } catch (e) {
       notice(
@@ -293,33 +340,38 @@ async function captureForm() {
         true,
       );
     } finally {
-      $("#save-next").disabled = false;
+      input.disabled = false;
+      save.disabled = false;
     }
   };
   $("#capture-form").onsubmit = async (e) => {
     e.preventDefault();
+    if (save.disabled || draft.state !== "editing") return;
     if (!draft.title.trim() && !draft.photo) {
       notice("Add a photo or a few words.", true);
       return;
     }
-    $("#save-next").disabled = true;
+    save.disabled = true;
     draft.state = "pending";
     if (!(await persist(draft))) {
       draft.state = "editing";
-      $("#save-next").disabled = false;
+      save.disabled = false;
       return;
     }
-    currentDraft = null;
-    await captureForm();
+    if (currentDraft === draft) currentDraft = null;
+    if (area.isConnected && active === c.id) {
+      await captureForm();
+      $("#description")?.focus({preventScroll: true});
+    }
     renderDrafts();
-    flushDrafts();
+    flushDrafts({ newCapturesOnly: true });
   };
 }
 async function persist(d) {
   try {
-    await store("put", structuredClone(d));
-    if ($("#draft-state"))
-      $("#draft-state").textContent = "Pending on this device";
+    await store("put", d);
+    if (currentDraft === d && $("#draft-state"))
+      $("#draft-state").textContent = d.state === "editing" ? "Draft kept on this device. Tap Add item to save." : "Queued on this device.";
     return true;
   } catch (e) {
     notice(
@@ -332,16 +384,40 @@ async function persist(d) {
 async function renderDrafts() {
   const el = $("#draft-list");
   if (!el) return;
-  const all = (await drafts())
-    .filter((d) => !d.kind && d.state !== "editing")
+  const all = (await draftSummaries())
+    .filter((d) => !d.kind && d.state !== "editing" &&
+      (tab !== "box" || (d.container_id === active && d.state !== "saved")))
     .sort((a, b) => b.created - a.created);
-  el.innerHTML =
-    all
-      .map(
-        (d) =>
-          `<div class="saved-row">${d.photo ? `<img src="${d.photo}" alt="">` : ""}<div><strong>${esc(d.title || "Unidentified item")}</strong><br><small>${esc(tub(d.container_id)?.code || "Original tub")} · ${d.state === "saved" ? "Saved on server" : d.state === "failed" ? "Failed — " + esc(d.error) : "Pending on this device"}</small></div>${d.state === "saved" ? `<button class="link" data-undo="${d.event}" data-draft="${d.id}">Undo</button>` : ""}</div>`,
-      )
-      .join("") || '<p class="muted">Your captures will appear here.</p>';
+  if (!el.isConnected) return;
+  el.innerHTML = all.map((d) => {
+    const status = d.state === "saved" ? "Saved in Stash" : d.id === uploadingDraftId ? "Sending to Stash…" :
+      d.state === "failed" ? captureError(d.error) : "Pending on this device";
+    return `<div class="saved-row">
+      ${d.serverPhoto ? `<img loading="lazy" src="${esc(thumb(d.serverPhoto))}" alt="">` : ""}
+      <div><strong>${esc(d.title || "Unidentified item")}</strong><br><small>${esc(tub(d.container_id)?.code || "Original box")} ·
+      <span data-upload-state="${esc(d.id)}">${esc(status)}</span></small></div>
+      ${d.hasPhoto && !d.serverPhoto ? `<button type="button" class="link" data-view-draft-photo="${esc(d.id)}">View photo</button>` : ""}
+      ${d.state === "saved" ? `<button class="link" data-undo="${esc(d.event)}" data-draft="${esc(d.id)}">Undo</button>` : ""}</div>`;
+  }).join("") || (tab === "box" ? "" : '<p class="muted">Your captures will appear here.</p>');
+  if (tab === "box" && all.length) {
+    const retry = document.createElement("button");
+    retry.className = "link";
+    retry.textContent = "Retry pending items";
+    retry.onclick = flushDrafts;
+    el.append(retry);
+  }
+  el.querySelectorAll("[data-view-draft-photo]").forEach((button) => {
+    button.onclick = guard(async () => {
+      const d = await readDraft(button.dataset.viewDraftPhoto);
+      if (!d?.photo && !d?.serverPhoto) { await renderDrafts(); return; }
+      modal("<h2>Item photo</h2>");
+      const image = document.createElement("img");
+      image.className = "detail-photo";
+      image.alt = d.title || "Item photo";
+      image.src = d.photo || thumb(d.serverPhoto);
+      $("#dialog-content").append(image);
+    });
+  });
   el.querySelectorAll("[data-undo]").forEach(
     (b) =>
       (b.onclick = async () => {
@@ -357,104 +433,107 @@ async function renderDrafts() {
       }),
   );
 }
-async function flushDrafts() {
-  if (sending || !navigator.onLine) return;
+function captureError(message) {
+  if (!message || /^(Load failed|Failed to fetch|NetworkError when attempting to fetch resource\.?)$/i.test(message))
+    return "No save confirmation. Keep this draft on this device and retry.";
+  return message;
+}
+
+// A second tab may already have saved or removed this capture. Never revive
+// a deleted entry or overwrite a confirmed receipt with a later network error.
+function updateUpload(id, patch) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("drafts", "readwrite");
+    const rows = tx.objectStore("drafts");
+    const get = rows.get(id);
+    get.onsuccess = () => {
+      const d = get.result;
+      if (d?.namespace === me.namespace && !d.kind && ["pending", "failed"].includes(d.state))
+        rows.put(Object.assign(d, patch));
+    };
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error || Error("Device storage was interrupted."));
+  });
+}
+
+async function flushDrafts({ newCapturesOnly = false } = {}) {
+  if (!me || !db) return;
+  if (!navigator.onLine) { notice("Drafts are kept on this device. Reconnect to send them."); return; }
+  if (sending) {
+    if (newCapturesOnly) flushRequested = true;
+    return;
+  }
   sending = true;
+  flushRequested = false;
   try {
-    for (const d of await drafts()) {
-      if (d.kind || !["pending", "failed"].includes(d.state)) continue;
+    const queue = (await draftSummaries()).filter((d) => !d.kind && (d.state === "pending" || (!newCapturesOnly && d.state === "failed")))
+      .sort((a, b) => a.created - b.created);
+    if (!queue.length) return;
+    const live = await api("me");
+    if (live.id !== me.id || live.namespace !== me.namespace) throw Error("Sign in with the original account to send these drafts.");
+    me.csrf = live.csrf;
+    for (const entry of queue) {
+      const d = await readDraft(entry.id);
+      if (!d || !["pending", "failed"].includes(d.state)) continue;
+      uploadingDraftId = d.id;
+      const state = document.querySelector(`[data-upload-state="${CSS.escape(d.id)}"]`);
+      if (state) state.textContent = "Sending to Stash…";
+      let result;
       try {
-        const live = await api("me");
-        if (live.id !== me.id)
-          throw Error(
-            "Account changed. Sign back in to the original account to send these drafts.",
-          );
-        const out = await api(
-          "items",
-          {
-            title: d.title,
-            photo: d.photo,
-            container_id: d.container_id,
-            quantity: d.quantity || null,
-          },
-          d.id,
-        );
-        d.state = "saved";
-        d.event = out.event;
-        await store("put", d);
+        // Keep this exact field order and the original operation ID for a
+        // legacy draft whose earlier server reply may have been lost.
+        const out = await api("items", {
+          title: d.title, photo: d.photo, container_id: d.container_id, quantity: d.quantity || null,
+        }, d.id);
+        if (!out?.event || !out?.record?.id) throw Error("No item confirmation received.");
+        result = {state: "saved", event: out.event, serverPhoto: out.record.photo, photo: "", error: ""};
       } catch (e) {
-        d.state = "failed";
-        d.error = e.message;
-        await store("put", d);
+        result = {state: "failed", error: e.status ? "Draft kept on this device. " + e.message :
+          "No save confirmation. Keep this draft on this device and retry."};
       }
-      await renderDrafts();
+      try {
+        await updateUpload(d.id, result);
+      } catch {
+        const message = result.state === "saved" ? "Saved in Stash. Retry to update the confirmation on this device." :
+          "The original draft is still on this device. Its upload status could not be updated.";
+        if (state) state.textContent = message;
+        throw Error(message);
+      }
+      if (state) state.textContent = result.state === "saved" ? "Saved in Stash" : result.error;
+      uploadingDraftId = null;
     }
-    if (navigator.onLine) await refresh();
+    await renderDrafts();
+    try {
+      await refresh();
+    } catch (e) {
+      if (e.status !== 401) notice("The inventory could not refresh. Reopen this box to see its latest contents.", true);
+      return;
+    }
+    if (tab === "box" && !$("#box-contents .inline-editor form")) renderContents();
   } catch (e) {
-    if (navigator.onLine) notice("Drafts retained. " + e.message, true);
+    if (e.status !== 401) notice("Drafts retained. " + e.message, true);
   } finally {
     sending = false;
+    uploadingDraftId = null;
+    if (flushRequested) flushDrafts({ newCapturesOnly: true });
   }
 }
 function renderContainers() {
-  $("#view").innerHTML =
-    header(
-      "A home for the odds & ends",
-      "Good things come<br>in ordinary tubs.",
-      "Move a tub once. Everything inside follows its location.",
-    ) +
-    `<div class="section-head"><h2>${tubs.length} containers</h2><button class="primary" id="new-tub">＋ New tub</button></div><div class="actions"><button id="container-bulk" class="primary">Create boxes in bulk</button><button id="container-batches">Box batches</button></div><div class="grid">${tubs.map((c) => `<article class="card container-card"><span class="code">${esc(c.code)}</span><h3>${esc(c.name || "Storage tub")}</h3><p class="location">${esc(c.effective_location || c.location || "Set a shelf or location")}</p><small>${items.filter((i) => i.container_id === c.id && i.status === "stored").length} records stored</small><button class="primary full" data-add-tub="${c.id}">Add here</button><button class="secondary full" data-tub="${c.id}">Details & label</button></article>`).join("")}</div>`;
+  $("#view").innerHTML = `<div class="section-head"><h1>Boxes</h1><button class="primary" id="new-tub">New box</button></div>
+    <div class="actions"><button id="container-bulk" class="secondary">Create boxes in bulk</button><button id="container-batches" class="secondary">Box batches</button></div>
+    ${designationSelect("designation-filter", designationFilter, true)}<div id="container-list" class="grid"></div>`;
   $("#new-tub").onclick = newTub;
   $("#container-bulk").onclick = guard(bulkBoxesPanel);
   $("#container-batches").onclick = guard(boxBatchesPanel);
-  document
-    .querySelectorAll("[data-add-tub]")
-    .forEach((b) => (b.onclick = () => selectTub(tub(b.dataset.addTub).code)));
-  document
-    .querySelectorAll("[data-tub]")
-    .forEach((b) => (b.onclick = () => showTub(b.dataset.tub)));
+  const list = () => {
+    $("#container-list").innerHTML = tubs.filter((c) => !designationFilter || c.designation === designationFilter)
+      .map((c) => boxCard(c)).join("") || "<p>No matching boxes.</p>";
+  };
+  bindDesignation(list);
+  list();
 }
 function newTub() {
   guard(() => boxEditor())();
-}
-function showTub(id) {
-  const c = tub(id);
-  modal(
-    `<p class="eyebrow">Container</p><h2>${esc(c.code)}</h2><form id="edit-tub"><label>Name<input name="name" value="${esc(c.name)}"></label><p>Current physical location: ${esc(c.effective_location || c.location || "Not set")}</p><button type="button" id="packing-details" class="secondary">Packing and location details</button>${!c.physical_location_id && !c.parent_id ? `<label>Location note<input name="location" value="${esc(c.location)}"></label>` : ""}<label>Optional tub photo<input id="tub-photo" type="file" accept="image/jpeg,image/png,image/webp"></label><button class="primary full">Save location</button><p id="form-error"></p></form><div class="label-print"><img class="label-preview" src="/api/label/${encodeURIComponent(c.code)}" alt="QR code for ${esc(c.code)}"><strong>${esc(c.name)}</strong><strong class="code">${esc(c.code)}</strong><p>Stash Conductor</p><small>${esc(location.origin + "/c/" + c.code)}</small></div><div class="row no-print"><button id="paper-print" class="secondary">Download A4 labels</button><button id="print" class="secondary">Brother label</button><button id="contents" class="secondary">View contents</button><button id="add-here" class="primary">Add here</button></div>`,
-  );
-  $("#packing-details").onclick = guard(() => boxEditor(c.id));
-  $("#paper-print").onclick = guard(() => paperSelection([c.id]));
-  $("#print").onclick = guard(() => printLabels(["box:" + c.id]));
-  $("#add-here").onclick = () => {
-    closeDialog();
-    selectTub(c.code);
-  };
-  $("#contents").onclick = () => {
-    closeDialog();
-    nav("find");
-    $("#results").innerHTML = items
-      .filter((i) => i.container_id === id)
-      .map(itemCard)
-      .join("");
-    $("#result-count").textContent = c.code;
-    bindCards();
-  };
-  $("#edit-tub").onsubmit = async (e) => {
-    e.preventDefault();
-    let p = Object.fromEntries(new FormData(e.target));
-    p.revision = c.revision;
-    const f = $("#tub-photo").files[0];
-    if (f) p.photo = await fileData(f);
-    try {
-      await api("containers/" + c.id, p);
-      await refresh();
-      closeDialog();
-      render();
-      notice("Location updated for this tub and everything inside.");
-    } catch (e) {
-      $("#form-error").textContent = e.message;
-    }
-  };
 }
 function fileData(f) {
   return new Promise((resolve, reject) => {
@@ -470,7 +549,7 @@ async function showItem(id) {
       i = out.item,
       c = tub(i.container_id);
     modal(
-      `<p class="eyebrow">${esc(statusNames[i.status])}</p><h2>${esc(i.title)}</h2>${i.photo ? `<a href="/api/media/${i.photo}" target="_blank" rel="noopener"><img class="detail-photo" src="${thumb(i.photo)}" alt="${esc(i.title)}"></a>` : ""}<p>${c ? esc(c.code + " · " + (c.effective_location || c.location || "Location not set")) : "Last tub: " + esc(tub(i.last_container_id)?.code || "Unknown")}<br><small>Last confirmed ${esc(new Date(i.confirmed).toLocaleString())}</small></p><div class="detail-actions"><button data-action="take" class="orange">Take out</button><button data-action="return" class="primary">Return / move</button><button data-action="missing" class="secondary">Not found here</button><button data-action="unknown" class="secondary">Unknown location</button><button data-action="used" class="secondary">Used up</button><button id="edit-item" class="secondary">Edit details</button>${i.quantity > 1 ? '<button data-action="split" class="secondary">Split count</button>' : ""}<button data-action="remove" class="secondary">Remove record</button></div><p class="muted">${i.quantity === null ? "Quantity unknown" : i.quantity + " " + esc(i.unit)}. Removal can be undone; originals are retained.</p><details><summary>Identity & device details</summary><p>Original words: ${esc(i.original || "Photo-only capture")}</p><p>Aliases: ${esc(i.aliases || "None yet")}</p><pre>${esc(JSON.stringify(i.metadata, null, 2))}</pre><h3>Unconfirmed suggestions</h3><pre>${esc(JSON.stringify(i.suggestions, null, 2))}</pre><p>Review suggestions, then use Edit details to confirm only supported facts.</p><p>Specifications need confirmed sources and units. Guesses are not electrical advice. Do not store passwords here.</p></details><details><summary>History (${out.history.length})</summary><ol class="history">${out.history.map((h, n) => `<li><strong>${esc(h.action)}</strong> · ${esc(h.actor)}<small>${esc(new Date(h.at).toLocaleString())}</small>${n === 0 ? `<button class="link" id="undo-latest" data-event="${h.id}">Undo latest</button>` : ""}</li>`).join("")}</ol></details><p id="form-error" role="alert"></p>`,
+      `<p class="eyebrow">${esc(statusNames[i.status])}</p><h2>${esc(i.title)}</h2>${i.photo ? `<a href="/api/media/${i.photo}" target="_blank" rel="noopener"><img class="detail-photo" src="${thumb(i.photo)}" alt="${esc(i.title)}"></a>` : ""}<p>${c ? esc(boxLabel(c) + " · " + designationNames[c.designation] + " · " + (c.effective_location || c.location || "Location not set")) : "Last tub: " + esc(tub(i.last_container_id)?.code || "Unknown")}<br><small>Last confirmed ${esc(new Date(i.confirmed).toLocaleString())}</small></p><div class="detail-actions"><button data-action="take" class="orange">Take out</button><button data-action="return" class="primary">Return / move</button><button data-action="missing" class="secondary">Not found here</button><button data-action="unknown" class="secondary">Unknown location</button><button data-action="used" class="secondary">Used up</button><button id="edit-item" class="secondary">Edit details</button>${i.quantity > 1 ? '<button data-action="split" class="secondary">Split count</button>' : ""}<button data-action="remove" class="secondary">Remove record</button></div><p class="muted">${i.quantity === null ? "Quantity unknown" : i.quantity + " " + esc(i.unit)}. Removal can be undone; originals are retained.</p><details><summary>Identity & device details</summary><p>Original words: ${esc(i.original || "Photo-only capture")}</p><p>Aliases: ${esc(i.aliases || "None yet")}</p><pre>${esc(JSON.stringify(i.metadata, null, 2))}</pre><h3>Unconfirmed suggestions</h3><pre>${esc(JSON.stringify(i.suggestions, null, 2))}</pre><p>Review suggestions, then use Edit details to confirm only supported facts.</p><p>Specifications need confirmed sources and units. Guesses are not electrical advice. Do not store passwords here.</p></details><details><summary>History (${out.history.length})</summary><ol class="history">${out.history.map((h, n) => `<li><strong>${esc(h.action)}</strong> · ${esc(h.actor)}<small>${esc(new Date(h.at).toLocaleString())}</small>${n === 0 ? `<button class="link" id="undo-latest" data-event="${h.id}">Undo latest</button>` : ""}</li>`).join("")}</ol></details><p id="form-error" role="alert"></p>`,
     );
     document
       .querySelectorAll("[data-action]")
@@ -606,8 +685,9 @@ async function selectTub(code) {
   }
   active = c.id;
   localStorage.setItem("stash-tub:" + me.namespace, active);
-  history.replaceState({}, "", "/c/" + c.code);
-  nav("add");
+  const boxPath = "/c/" + encodeURIComponent(c.code);
+  if (location.pathname !== boxPath) history.replaceState({}, "", boxPath);
+  await nav("box");
 }
 function parseCode(raw) {
   try {
@@ -717,14 +797,15 @@ async function settings() {
       }),
   );
   $("#clear-saved").onclick = async () => {
-    for (const d of await drafts())
+    for (const d of await draftSummaries())
       if (d.state === "saved") await store("delete", d.id);
     notice(
       "Saved local copies cleared. Server records and pending drafts remain.",
     );
   };
-  $("#logout").onclick = async () => {
-    const pending = (await drafts()).filter((d) => d.state !== "saved");
+  $("#logout").onclick = guard(async () => {
+    const localDrafts = await draftSummaries();
+    const pending = localDrafts.filter((d) => d.state !== "saved");
     if (
       pending.length &&
       !confirm(
@@ -732,17 +813,21 @@ async function settings() {
       )
     )
       return;
-    for (const d of await drafts()) await store("delete", d.id);
-    localStorage.removeItem("stash-tub:" + me.namespace);
-    localStorage.removeItem("stash-place:" + me.namespace);
-    if ("caches" in window)
-      for (const k of await caches.keys()) await caches.delete(k);
-    await fetch("/auth/logout", {
-      method: "POST",
-      headers: { "X-CSRFToken": me.csrf },
+    const result = await fetch("/auth/logout", {
+      method: "POST", headers: { "X-CSRFToken": me.csrf },
     });
-    location.href = "/auth/login";
-  };
+    if (!result.ok) throw Error("Sign out could not be confirmed. Try Sign out again.");
+    try {
+      localStorage.removeItem("stash-tub:" + me.namespace);
+      localStorage.removeItem("stash-place:" + me.namespace);
+      for (const d of localDrafts) await store("delete", d.id);
+      if ("caches" in window)
+        for (const k of await caches.keys()) if (k.startsWith("stash-shell-")) await caches.delete(k);
+    } finally {
+      // Browsers that honour Clear-Site-Data may have already closed IndexedDB.
+      location.replace("/auth/signed-out");
+    }
+  });
   if (me.owner) {
     $("#export").onclick = async () => {
       const out = await api("export");
@@ -762,7 +847,7 @@ async function settings() {
 async function access() {
   const out = await api("users");
   modal(
-    `<h2>User access</h2><p>${me.auth_mode === "oidc" ? "Membership is managed by the identity provider. Existing sessions expire within one hour." : "Owner-managed local accounts. Password recovery uses the documented interactive account command."}</p>${out.users.map((u) => `<p>${esc(u.first_name || u.username)} · ${u.is_staff ? "Owner" : "Member"} · ${u.is_active ? "Active" : "Disabled"}</p>`).join("")}${me.auth_mode === "local" ? '<form id="new-user"><label>Username<input name="username" required></label><label>Initial password<input name="password" type="password" minlength="12" required autocomplete="new-password"></label><button class="primary full">Add member</button><p id="form-error"></p></form>' : ""}`,
+    `<h2>User access</h2><p>${me.auth_mode === "oidc" ? "The identity provider manages membership. Stash checks access when it renews your session." : "Owner-managed local accounts. Password recovery uses the documented interactive account command."}</p>${out.users.map((u) => `<p>${esc(u.first_name || u.username)} · ${u.is_staff ? "Owner" : "Member"} · ${u.is_active ? "Active" : "Disabled"}</p>`).join("")}${me.auth_mode === "local" ? '<form id="new-user"><label>Username<input name="username" required></label><label>Initial password<input name="password" type="password" minlength="12" required autocomplete="new-password"></label><button class="primary full">Add member</button><p id="form-error"></p></form>' : ""}`,
   );
   if ($("#new-user"))
     $("#new-user").onsubmit = async (e) => {
@@ -837,11 +922,11 @@ $("#settings").onclick = () => settings().catch((e) => notice(e.message, true));
 document.querySelectorAll("[data-tab]").forEach(
   (b) =>
     (b.onclick = () => {
-      history.replaceState({}, "", "/");
+      history.replaceState({}, "", b.dataset.tab === "packing" ? "/packing" : "/?view=" + b.dataset.tab);
       nav(b.dataset.tab);
     }),
 );
-(async () => {
+document.addEventListener("DOMContentLoaded", async () => {
   try {
     me = await api("me");
     db = await openDB();
@@ -850,15 +935,17 @@ document.querySelectorAll("[data-tab]").forEach(
     const match = location.pathname.match(/^\/c\/([^/]+)$/),
       item = location.pathname.match(/^\/i\/([^/]+)$/);
     if (location.pathname.startsWith("/t/")) {
-      await renderPacking();
+      await nav("packing");
       await openTag(location.pathname.slice(3));
     } else if (location.pathname.startsWith("/l/")) {
       nav("packing");
       await locationMove(location.pathname.slice(3));
     } else if (location.pathname === "/packing") nav("packing");
+    else if (location.pathname === "/how-to") nav("help");
     else if (match) await selectTub(decodeURIComponent(match[1]));
     else {
-      render();
+      const view = new URLSearchParams(location.search).get("view");
+      await nav(["find", "add", "containers"].includes(view) ? view : "find");
       if (item) showItem(item[1]);
     }
     updateOnline();
@@ -869,4 +956,4 @@ document.querySelectorAll("[data-tab]").forEach(
   } catch (e) {
     notice(e.message, true);
   }
-})();
+});

@@ -3,6 +3,7 @@
 import csv
 import io
 import secrets
+import unicodedata
 from datetime import date
 from urllib.parse import urlsplit
 
@@ -14,6 +15,64 @@ from .api import Problem, api, cdata, event, revision, text
 from .models import Container, Event, Location, Tag, TagBatch
 
 STATES = ("empty", "partly_packed", "sealed", "in_transit", "stored", "unpacked")
+STARTER_CATEGORIES = (
+    "Bedding",
+    "Books",
+    "Clothing",
+    "Decorations",
+    "Documents",
+    "Electronics",
+    "Kitchen",
+    "Tools",
+    "Toys",
+)
+STARTER_ROOMS = (
+    "Bathroom",
+    "Bedroom",
+    "Dining room",
+    "Garage",
+    "Hallway",
+    "Kitchen",
+    "Laundry",
+    "Living room",
+    "Office",
+)
+
+
+def packing_choices():
+    """Build form choices from saved household values, independent of list filters."""
+    categories, rooms, locations = {}, {}, {}
+
+    def remember(choices, value):
+        value = value.strip()
+        if value:
+            key = unicodedata.normalize("NFC", value).casefold()
+            choices.setdefault(key, value)
+
+    for category, current, future in Container.objects.order_by("code").values_list(
+        "category", "current_room", "destination"
+    ):
+        remember(categories, category)
+        remember(rooms, current)
+        remember(rooms, future)
+    for name in Location.objects.order_by("code").values_list("name", flat=True):
+        remember(locations, name)
+    for category in STARTER_CATEGORIES:
+        remember(categories, category)
+    for room in STARTER_ROOMS:
+        remember(rooms, locations.get(room.casefold(), room))
+    # A location can be a property, room or shelf. Offer its name separately
+    # for deliberate selection unless the same room is already available.
+    for key in rooms:
+        locations.pop(key, None)
+    return {
+        name: [values[key] for key in sorted(values)]
+        for name, values in (
+            ("categories", categories),
+            ("rooms", rooms),
+            ("locations", locations),
+        )
+    }
 
 
 def ancestry(obj, field="parent"):
@@ -62,9 +121,46 @@ def audit(r, entity, obj, action, before, after):
     )
 
 
+def designation(value):
+    if value not in ("moving", "storage"):
+        raise Problem("Choose moving or long-term storage")
+    return value
+
+
+def room_name(value):
+    room = text(value, 160)
+    if len(room.splitlines()) > 1:
+        raise Problem("Use a single line for the room")
+    return room
+
+
+def room_fields(payload):
+    fields = {}
+    if "current_room" in payload:
+        fields["current_room"] = room_name(payload["current_room"])
+    if "future_room_override" in payload:
+        value = payload["future_room_override"]
+        fields["destination"] = room_name("" if value is None else value)
+    elif "destination" in payload:
+        fields["destination"] = text(payload["destination"], 160)
+    return fields
+
+
 def apply_box(c, p):
+    if "random_name" in p and p["random_name"] != c.random_name:
+        raise Problem("The random name stays with this box")
+    if "title" in p or (
+        "name" in p and (c._state.adding or p["name"] != (c.title or c.random_name))
+    ):
+        title = text(p.get("title", p.get("name")), 160)
+        if len(title.splitlines()) > 1:
+            raise Problem("Use a single line for the box title")
+        c.title = title
+    if "designation" in p:
+        c.designation = designation(p["designation"])
+    for field, value in room_fields(p).items():
+        setattr(c, field, value)
     for field, limit in [
-        ("destination", 160),
         ("description", 10000),
         ("category", 160),
         ("keywords", 500),
@@ -91,8 +187,9 @@ def apply_box(c, p):
             if p["physical_location_id"]
             else None
         )
-        c.parent = None
-        c.location = ""
+        if c.physical_location_id:
+            c.parent = None
+            c.location = ""
     if "parent_id" in p:
         parent = Container.objects.get(pk=p["parent_id"]) if p["parent_id"] else None
         if parent and any(x.pk == c.pk for x in ancestry(parent)):
@@ -342,13 +439,23 @@ def tags(r, token=None):
 @api
 def manifest(r):
     rows = []
-    for c in Container.objects.order_by("code"):
+    boxes = Container.objects.order_by("code")
+    if r.GET.get("designation"):
+        boxes = boxes.filter(designation=designation(r.GET["designation"]))
+    for c in boxes:
         rows.append(
             {
                 "code": c.code,
-                "name": c.name,
+                "name": c.title or c.random_name,
+                "random_name": c.random_name,
+                "title": c.title,
+                "category": c.category,
+                "designation": c.designation,
                 "location": whereabouts(c),
+                "current_room": c.current_room,
+                "future_room": c.future_room,
                 "destination": c.destination,
+                "follows_current_room": c.follows_current_room,
                 "state": c.packing_state,
                 "priority": c.priority,
                 "description": c.description,
@@ -365,8 +472,15 @@ def manifest(r):
             fieldnames=[
                 "code",
                 "name",
+                "random_name",
+                "title",
+                "category",
+                "designation",
                 "location",
+                "current_room",
+                "future_room",
                 "destination",
+                "follows_current_room",
                 "state",
                 "priority",
                 "description",

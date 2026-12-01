@@ -70,3 +70,8 @@ Verify the actual ESP32 model, XC4506 chipset, tag GET_VERSION, capacity and cas
 Plain NTAG stickers work best on nonmetallic surfaces. Metal detunes an ordinary antenna; use a suitable ferrite backed on metal tag or a tested spacer. Test the final mounting position on the actual box. Do not permanently lock during commissioning. The Brother's NFC touch to connect feature pairs a phone with the printer and is not an inventory tag encoder.
 
 Sources: [Jaycar XC4506 sheet](https://media.jaycar.com.au/product/resources/XC4506_datasheetMain_67882.pdf), [NXP MFRC522](https://www.nxp.com/docs/en/data-sheet/MFRC522.pdf), [NXP NTAG21x](https://www.nxp.com/docs/en/data-sheet/NTAG213_215_216.pdf), [ESPHome RC522](https://esphome.io/components/binary_sensor/rc522/), [Espressif C3 hardware guidance](https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32c3/schematic-checklist.html), [SuperMini vendor schematic](https://dl.artronshop.co.th/ESP32-C3%20SuperMini%20datasheet.pdf), [SuperMini supplier pin guide](https://www.auscomtech.com.au/support/guides/esp32-c3-supermini-development-board-arduino-setup-pinout-wifi-troubleshooting/).
+
+
+### Skipping a failed write
+
+The current station firmware can retain a pending tag after an operator skips its failed write. A restart preserves that reservation. If the station keeps requesting the previous sticker, pause the station batch and use the documented phone write-and-readback workflow for other unassigned stickers. Existing verified stickers and box links continue to work. The firmware issue is tracked in [the original station review](https://github.com/sheldondickinson/stash-conductor/pull/1).

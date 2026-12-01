@@ -34,6 +34,7 @@ MIDDLEWARE = [
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "inventory.middleware.Headers",
+    "inventory.oidc_session.RenewSession",
 ]
 ROOT_URLCONF = "stash.urls"
 TEMPLATES = [
@@ -72,7 +73,8 @@ SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SECURE = ORIGIN.startswith("https:")
 SESSION_COOKIE_NAME = "__Host-stash" if SESSION_COOKIE_SECURE else "stash_session"
 SESSION_COOKIE_SAMESITE = "Lax"
-SESSION_COOKIE_AGE = 3600
+SESSION_COOKIE_AGE = 3600  # Pre-login and legacy sessions
+HOUSEHOLD_SESSION_DAYS = 14
 CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_CONTENT_TYPE_NOSNIFF = True
@@ -89,6 +91,7 @@ USE_TZ = True
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Operator controlled only. Never accept a printer address or executable from an API request.
+PRINT_TIME_ZONE = os.environ.get("STASH_PRINT_TIME_ZONE", "UTC")
 PRINT_BRIDGE = os.environ.get("STASH_PRINT_BRIDGE", "/usr/local/bin/stash-print-bridge")
 PRINTER_CONFIG = os.environ.get(
     "STASH_PRINTER_CONFIG", "/run/stash-printer/config.json"

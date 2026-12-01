@@ -33,8 +33,8 @@ class BoxBatchTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         return payload, response.json()
 
-    def test_quantities_saved_names_pairing_pages_and_reprints(self):
-        for count in [1, 11, 12, 13, 24]:
+    def test_quantities_saved_names_copies_pages_and_reprints(self):
+        for count in [1, 7, 8, 9, 24]:
             before = Container.objects.count()
             payload, batch = self.batch(count)
             self.assertEqual(Container.objects.count() - before, count)
@@ -46,7 +46,7 @@ class BoxBatchTests(TestCase):
             response = self.client.get(f"/api/box-batches/{batch['id']}/labels.pdf")
             self.assertEqual(response.status_code, 200)
             pdf = PdfReader(io.BytesIO(response.content))
-            self.assertEqual(len(pdf.pages), (count + 11) // 12)
+            self.assertEqual(len(pdf.pages), (count + 7) // 8)
             for page_index, page in enumerate(pdf.pages):
                 self.assertAlmostEqual(
                     float(page.mediabox.width) * 25.4 / 72, 210, places=3
@@ -55,13 +55,13 @@ class BoxBatchTests(TestCase):
                     float(page.mediabox.height) * 25.4 / 72, 297, places=3
                 )
                 lines = [line.strip() for line in page.extract_text().splitlines()]
-                expected = batch["boxes"][page_index * 12 : (page_index + 1) * 12]
+                expected = batch["boxes"][page_index * 8 : (page_index + 1) * 8]
                 self.assertEqual(
                     [x for x in lines if x.startswith("B") and x[1:].isdigit()],
-                    [b["code"] for b in expected for _ in range(2)],
+                    [b["code"] for b in expected for _ in range(3)],
                 )
                 for box in expected:
-                    self.assertEqual(lines.count(box["name"]), 2)
+                    self.assertEqual(lines.count(box["random_name"]), 3)
             repeat = self.post("box-batches", payload, payload["request_id"])
             self.assertEqual(repeat.json(), batch)
             # A new receipt key with the same persisted request ID is still the same batch.
@@ -127,8 +127,8 @@ class BoxBatchTests(TestCase):
         )
 
     def test_case_insensitive_names_exhaustion_and_stale_preview(self):
-        Container.objects.create(code="LEGACY1", name=" nIgEl ")
-        Container.objects.create(code="LEGACY2", name=" nIgEl ")
+        Container.objects.create(code="LEGACY1", name=" nIgEl ", random_name="nIgEl")
+        Container.objects.create(code="LEGACY2", name=" nIgEl ", random_name="nIgEl")
         with patch("inventory.box_names.NAMES", ("Nigel", "Mabel")):
             _, first = self.batch(3, proposed_names=["Nigel", "Mabel", "Nigel"])
             names = [b["name"] for b in first["boxes"]]
@@ -151,7 +151,7 @@ class BoxBatchTests(TestCase):
             r = self.client.get(f"/api/box-batches/{batch['id']}/labels.pdf")
             self.assertEqual(r.status_code, 503)
         self.assertEqual(Container.objects.count(), 1)
-        box.name = "Florence"
+        box.title = "Kitchen drawer"
         box.description = "Winter bedding"
         box.save()
         response = self.client.get(f"/api/box-batches/{batch['id']}/labels.pdf")
@@ -160,12 +160,12 @@ class BoxBatchTests(TestCase):
             .pages[0]
             .extract_text()
             .splitlines()
-            .count("Florence"),
-            2,
+            .count("Kitchen drawer"),
+            3,
         )
         self.assertEqual(box_label(box)["url"], url)
         self.assertEqual(BoxBatchMember.objects.filter(batch_id=batch["id"]).count(), 1)
-        self.assertEqual(definition("box:" + str(box.id))["title"], "Florence")
+        self.assertEqual(definition("box:" + str(box.id))["title"], "Kitchen drawer")
         self.assertEqual(
             self.client.get("/api/box-labels.pdf?codes=" + box.code).status_code, 200
         )

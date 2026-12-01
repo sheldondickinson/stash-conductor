@@ -5,10 +5,12 @@ Open **Pack** to prepare tags, work through boxes, move them and print a manifes
 1. Create a batch in **Prepare tags**. Each tag has a different permanent URL and readable code. Generation is not encoding.
 2. Encode and read back one sticker, using the station or the phone workflow below. Optionally queue its matching label after verification. Check the print queue separately.
 3. Open the tag URL or scan its QR. Create a box or select an existing box. Assignment requires a confirmed server response.
-4. Add a whole box description, photo, physical location and intended room. Category, count and review date are optional. Your keyboard microphone can dictate into ordinary text fields.
-5. Save, then choose **Add items and photos**, **Print label** or **Scan next box**. Detailed items are optional. The Add screen supports repeated photo captures and quantities.
+4. An assigned tag or box QR opens **Contents** and **Add an item**. Enter a few words or add a photo and press **Add item**. Repeat in the same box. Tap **Edit** or **Remove** beside an entry to correct it.
+5. In **Box details**, enter an optional title, tap **Browse** beside **Category** to pick one, or type part of its name to filter the list. You can also type a new category. Select **Moving** or **Long-term storage**. Save those details. **Location and packing notes** holds the longer description, photo, destination and existing packing fields.
 
-Use the permanent identifier label without a title when contents will change. A second label with the short title can be replaced separately. Never create another inventory box just to reprint or replace a tag.
+For a moving box, tap **Browse** beside **Current room** to see room names and saved locations. Typing a few letters filters both lists. You can also enter a new room name. Save the box to make a new name available on other boxes. The future room follows your current room until you choose or enter a different one. Switch back to matching the current room whenever you like. The moving label shows the future room, so someone carrying the box knows where to put it. Set a precise physical location separately if you also want to track a property, shelf or another box.
+
+The label shows the permanent code, random given name, current title and QR. After editing a title you can print an updated label. Every earlier QR still opens the same box. Never create another inventory box just to reprint or replace a tag.
 
 ## Places and moves
 
@@ -34,4 +36,4 @@ On supported iPhones, a background NDEF HTTPS read displays a notification. Tapp
 
 Sources: [NFC Tools for iOS](https://www.wakdev.com/en/apps/nfc-tools-ios.html), [Apple background NFC](https://developer.apple.com/documentation/CoreNFC/adding-support-for-background-tag-reading).
 
-Prepare twelve empty named boxes at once with **Create boxes in bulk**, then cut out paired A4 labels. See [paper label guide](paper-labels.md).
+Prepare twelve empty named boxes at once with **Create boxes in bulk**, then cut out the A4 labels. See [paper label guide](paper-labels.md).

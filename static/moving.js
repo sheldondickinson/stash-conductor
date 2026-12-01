@@ -41,10 +41,12 @@ const download = (name, value) => {
 async function renderPacking() {
   await refresh();
   places = (await api("locations")).locations;
+  if (tab !== "packing") return;
   $("#view").innerHTML =
-    `<div class="section-head"><div><p class="eyebrow">Moving and storage</p><h1>One box at a time.</h1></div><button id="pack-new" class="primary">New box</button></div><div class="actions"><button id="bulk-boxes" class="primary">Create boxes in bulk</button><button id="box-batches" class="secondary">Box batches</button><button id="prepare-tags">Prepare tags</button><button id="packing-scan">Scan next box</button><button id="manage-locations" class="secondary">Locations and moves</button><button id="printer-panel" class="secondary">Printer and queue</button><button id="manifest" class="secondary">Moving manifest</button><button id="recent" class="secondary">Recent changes</button></div><div class="pack-filters"><label>Show<select id="pack-filter"><option value="">All boxes</option><option value="packing">Still packing</option><option value="priority">Essentials and priority</option>${Object.entries(
+    `<div class="section-head"><div><h1>Pack boxes</h1></div><button id="pack-new" class="primary">New box</button></div><div class="actions"><button id="packing-scan">Scan a box</button><button id="bulk-boxes" class="secondary">Create boxes in bulk</button></div><details class="packing-tools"><summary>Labels, moves and history</summary><div class="actions"><button id="box-batches" class="secondary">Box batches</button><button id="prepare-tags">Prepare tags</button><button id="manage-locations" class="secondary">Locations and moves</button><button id="printer-panel" class="secondary">Printer and queue</button><button id="manifest" class="secondary">Moving manifest</button><button id="recent" class="secondary">Recent changes</button></div></details><div class="pack-filters">${designationSelect("designation-filter", designationFilter, true)}<label>Packing filter<select id="pack-filter"><option value="">All boxes</option><option value="no-items">Empty · 0 items</option><option value="has-items">Contains items</option><option value="packing">Still packing</option><option value="priority">Essentials and priority</option>${Object.entries(
       packingNames,
     )
+      .filter(([key]) => key !== "empty")
       .map(([k, v]) => `<option value="${k}">${v}</option>`)
       .join(
         "",
@@ -63,7 +65,8 @@ async function renderPacking() {
       q = $("#pack-search").value.toLowerCase();
     const rows = tubs.filter(
       (c) =>
-        (!f ||
+        (!designationFilter || c.designation === designationFilter) &&
+        (!f || (f === "no-items" && !c.item_count) || (f === "has-items" && c.item_count > 0) ||
           (f === "packing"
             ? ["empty", "partly_packed"].includes(c.packing_state)
             : f === "priority"
@@ -75,20 +78,8 @@ async function renderPacking() {
     );
     $("#pack-boxes").innerHTML =
       rows
-        .map(
-          (c) =>
-            `<article class="card pack-card"><label class="check"><input type="checkbox" data-box-select="${c.id}" ${boxSelection.has(c.id) ? "checked" : ""}> Select ${esc(c.code)}</label><h2>${esc(c.code)}</h2><h3>${esc(c.name || "Box")}</h3><span class="badge">${packingNames[c.packing_state]}</span><p>${esc(c.effective_location || "Location not set")}</p><p>Destination: ${esc(c.destination || "Not set")}</p><p>${[c.fragile ? "Fragile" : "", c.heavy ? "Heavy" : "", c.priority ? "Priority" : ""].filter(Boolean).join(" · ")}</p><p>${esc(c.description)}</p><button data-pack-box="${c.id}" class="primary full">Pack or edit</button><button data-pack-add="${c.id}" class="secondary full">Add items and photos</button></article>`,
-        )
-        .join("") ||
-      "<p>No boxes match. Prepare a tag or create your first box.</p>";
-    document
-      .querySelectorAll("[data-pack-box]")
-      .forEach((b) => (b.onclick = guard(() => boxEditor(b.dataset.packBox))));
-    document
-      .querySelectorAll("[data-pack-add]")
-      .forEach(
-        (b) => (b.onclick = () => selectTub(tub(b.dataset.packAdd).code)),
-      );
+        .map((c) => boxCard(c, true))
+        .join("") || "<p>No boxes match.</p>";
     document.querySelectorAll("[data-box-select]").forEach(
       (b) =>
         (b.onchange = () => {
@@ -102,11 +93,10 @@ async function renderPacking() {
   const selection = () => {
     const ids = [...boxSelection].filter((id) => tub(id));
     $("#pack-selection").innerHTML = ids.length
-      ? `<p>${ids.length} selected</p><div class="actions"><button id="paper-boxes">Download A4 labels</button><button id="print-boxes">Brother labels</button><button id="name-boxes" class="secondary">Name unnamed boxes</button><button id="move-boxes">Move selected</button><button id="clear-boxes" class="secondary">Clear</button></div>`
+      ? `<p>${ids.length} selected</p><div class="actions"><button id="paper-boxes">Download A4 labels</button><button id="print-boxes">Brother labels</button><button id="move-boxes">Move selected</button><button id="clear-boxes" class="secondary">Clear</button></div>`
       : "";
     if (ids.length) {
       $("#paper-boxes").onclick = guard(() => paperSelection(ids));
-      $("#name-boxes").onclick = guard(() => nameSelectedBoxes(ids));
       $("#print-boxes").onclick = guard(() =>
         printLabels(ids.map((id) => "box:" + id)),
       );
@@ -118,6 +108,7 @@ async function renderPacking() {
       };
     }
   };
+  bindDesignation(list);
   $("#pack-filter").onchange = list;
   $("#pack-search").oninput = list;
   list();
@@ -134,20 +125,21 @@ async function boxEditor(id = null, tag = null) {
         packing_state: "empty",
         physical_location_id:
           localStorage.getItem("stash-place:" + me.namespace) || "",
-        destination: "",
+        current_room: "",
+        future_room_override: null,
         description: "",
       };
   const draftKey = "box:" + (id || tag?.token || "new") + ":" + me.namespace;
-  let saved = (await drafts()).find((d) => d.id === draftKey),
+  let saved = await readDraft(draftKey),
     c = saved?.value || current;
   let key = saved?.operation_id || crypto.randomUUID();
   let submittedPayload = saved?.submitted_payload || null;
   modal(
-    `<p class="eyebrow">${tag ? "Prepared tag " + esc(tag.code) : "Packing"}</p><h2>${id ? esc(current.code) : "New box"}</h2>${saved ? '<p role="status">Recovered a local draft. It has not been synchronised.</p>' : ""}<form id="box-form">${!id ? `<label>Box code<input name="code" value="${esc(c.code)}" placeholder="Leave empty for an automatic code" maxlength="24"></label>` : ""}<label>Box name<input name="name" value="${esc(c.name)}" placeholder="Random given name when left empty" maxlength="160"></label><label>Whole box contents<textarea name="description">${esc(c.description)}</textarea></label><label>Photo<input id="packing-photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></label><div id="packing-photo-preview">${c.photo?.startsWith("data:") ? `<img class="preview" src="${c.photo}" alt="Draft box photo">` : current.photo ? `<img class="preview" src="${thumb(current.photo)}" alt="Box photo">` : ""}</div><label>Current physical location<select name="physical_location_id">${options(places, c.physical_location_id, "Not set")}</select></label><label>Inside another box<select name="parent_id">${options(
-      tubs.filter((b) => b.id !== id),
+    `<p class="eyebrow">${tag ? "Prepared tag " + esc(tag.code) : "Packing"}</p><h2>${id ? esc(boxLabel(current)) : "New box"}</h2>${saved ? '<p role="status">Recovered a local draft. It has not been synchronised.</p>' : ""}<form id="box-form"><label>Title (optional)<input name="title" value="${esc(c.title ?? (saved?.value.name || ""))}" placeholder="e.g. Kitchen utensils" maxlength="160"></label>${categoryField(c.category, "editor-categories")}${designationSelect("editor-designation", c.designation || "moving")}${roomFields(c, "editor-rooms")}<details><summary>Location, photos and packing notes</summary>${!id ? `<label>Custom box code (optional)<input name="code" value="${esc(c.code)}" maxlength="24"></label>` : ""}<label>Whole box contents<textarea name="description">${esc(c.description)}</textarea></label><label>Photo<input id="packing-photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></label><div id="packing-photo-preview">${c.photo?.startsWith("data:") ? `<img class="preview" src="${c.photo}" alt="Draft box photo">` : current.photo ? `<img class="preview" src="${thumb(current.photo)}" alt="Box photo">` : ""}</div><label>Location note<input name="location" maxlength="300" value="${esc(c.location)}"></label><label>Current physical location<select name="physical_location_id">${options(places, c.physical_location_id, "Not set")}</select></label><label>Inside another box<select name="parent_id">${options(
+      tubs.filter((b) => b.id !== id).map((b) => ({id: b.id, name: boxLabel(b)})),
       c.parent_id,
       "No parent box",
-    )}</select></label><label>Intended destination room<input name="destination" value="${esc(c.destination)}"></label><label>Packing state<select name="packing_state">${Object.entries(
+    )}</select></label><label>Packing state<select name="packing_state">${Object.entries(
       packingNames,
     )
       .map(
@@ -156,16 +148,20 @@ async function boxEditor(id = null, tag = null) {
       )
       .join(
         "",
-      )}</select></label><div class="actions">${["fragile", "heavy", "priority"].map((f) => `<label class="check"><input type="checkbox" name="${f}" ${c[f] ? "checked" : ""}>${f === "priority" ? "Priority unpacking" : f[0].toUpperCase() + f.slice(1)}</label>`).join("")}</div><details><summary>Storage details</summary><label>Category<input name="category" value="${esc(c.category)}"></label><label>Keywords<input name="keywords" value="${esc(c.keywords)}"></label><label>Storage notes<textarea name="storage_notes">${esc(c.storage_notes)}</textarea></label><label>Review date, optional<input name="review_date" type="date" value="${esc(c.review_date)}"></label></details><p id="box-draft-status" role="status">Draft saves on this device as you type.</p><button id="box-save" class="primary full">Save box</button><p id="form-error" role="alert"></p></form>${id ? '<div class="actions"><button id="box-paper">Download A4 labels</button><button id="box-label">Brother label</button><button id="box-tags" class="secondary">Tags</button><button id="box-history" class="secondary">History</button></div>' : ""}`,
+      )}</select></label><div class="actions">${["fragile", "heavy", "priority"].map((f) => `<label class="check"><input type="checkbox" name="${f}" ${c[f] ? "checked" : ""}>${f === "priority" ? "Priority unpacking" : f[0].toUpperCase() + f.slice(1)}</label>`).join("")}</div><label>Keywords<input name="keywords" value="${esc(c.keywords)}"></label><label>Storage notes<textarea name="storage_notes">${esc(c.storage_notes)}</textarea></label><label>Review date, optional<input name="review_date" type="date" value="${esc(c.review_date)}"></label></details><p id="box-draft-status" role="status">Draft saves on this device as you type.</p><button id="box-save" class="primary full">Save box</button><p id="form-error" role="alert"></p></form>${id ? '<div class="actions"><button id="box-paper">Download A4 labels</button><button id="box-label">Brother label</button><button id="box-tags" class="secondary">Tags</button><button id="box-history" class="secondary">History</button></div>' : ""}`,
   );
+  bindPackingChoices($("#box-form"));
+  const readRooms = bindRoomFields($("#editor-rooms"));
   let photoData = c.photo?.startsWith("data:") ? c.photo : "";
   const value = () => {
     const v = Object.fromEntries(new FormData($("#box-form")));
+    v.designation = v["editor-designation"];
+    delete v["editor-designation"];
     for (const f of ["fragile", "heavy", "priority"])
       v[f] = $("#box-form").elements[f].checked;
     v.revision = c.revision;
     if (photoData) v.photo = photoData;
-    return v;
+    return { ...v, ...readRooms() };
   };
   let writes = Promise.resolve();
   const retain = () => {
@@ -240,21 +236,9 @@ async function boxEditor(id = null, tag = null) {
         p.physical_location_id || "",
       );
       await refresh();
-      modal(
-        `<h2>${esc(box.name)} · ${esc(box.code)} saved</h2><p>Saved on the server. Ready for the next step.</p><div class="actions"><button id="saved-add" class="primary">Add items and photos</button><button id="saved-print">Print label</button><button id="saved-scan">Scan next box</button><button id="saved-pack" class="secondary">Packing view</button></div>`,
-      );
-      $("#saved-add").onclick = () => {
-        closeDialog();
-        selectTub(box.code);
-      };
-      $("#saved-print").onclick = guard(() =>
-        printLabels([tag ? "tag:" + tag.token : "box:" + box.id]),
-      );
-      $("#saved-scan").onclick = () => scanAny();
-      $("#saved-pack").onclick = () => {
-        closeDialog();
-        nav("packing");
-      };
+      closeDialog();
+      await selectTub(box.code);
+      notice("Box saved.");
     } catch (e) {
       if ($("#box-save")) $("#box-save").disabled = false;
       if (id && e.message.includes("changed elsewhere")) {
@@ -300,7 +284,9 @@ async function openTag(value) {
   const t = (await api("tags/" + encodeURIComponent(value))).tag;
   if (t.state === "active" && t.container_id) {
     closeDialog();
-    await boxEditor(t.container_id);
+    const box = tub(t.container_id) || await api("containers/" + t.container_id);
+    if (!tub(box.id)) tubs.push(box);
+    await selectTub(box.code);
     return;
   }
   if (t.state === "active" && t.location_id) {
@@ -323,7 +309,8 @@ async function openTag(value) {
         revision: t.revision,
         container_id: id,
       });
-      await boxEditor(id);
+      closeDialog();
+      await selectTub(tub(id).code);
     });
   }
   $("#tag-manage").onclick = () => tagDetail(t);
@@ -561,7 +548,7 @@ async function printLabels(refs) {
   if (!refs.length) throw Error("Select at least one label");
   const p = await api("printer");
   modal(
-    `<h2>Print labels</h2><p>${refs.length} labels · ${p.tape_mm} mm tape · ${p.print_height_mm} mm printable height · ${p.dpi} dpi</p><p>Preview is the raster sent to the printer. Use the PNG in P touch Editor or the exact size SVG when direct printing is unavailable.</p><img id="print-preview" class="label-preview" src="/api/label-preview?ref=${encodeURIComponent(refs[0])}" alt="Actual label preview"><label>Copies of each label<input id="label-copies" type="number" value="1" min="1" max="20"></label><p>Saved box names are included on every box label.</p><div class="actions"><button id="queue-labels" class="primary">Queue labels</button><a id="png-export" href="/api/label-preview?ref=${encodeURIComponent(refs[0])}&download=1">Download PNG</a><a id="svg-export" href="/api/label-preview?ref=${encodeURIComponent(refs[0])}&format=svg">Exact size SVG</a><button id="labels-queue" class="secondary">Printer and queue</button></div><p id="form-error" role="alert"></p>`,
+    `<h2>Print labels</h2><p>${refs.length} labels · ${p.tape_mm} mm tape · ${p.print_height_mm} mm printable height · ${p.dpi} dpi</p><p>Check the first label below before queuing the job.</p><img id="print-preview" class="label-preview" src="/api/label-preview?ref=${encodeURIComponent(refs[0])}" alt="Actual label preview"><label>Copies of each label<input id="label-copies" type="number" value="3" min="1" max="20"></label><div class="actions"><button id="queue-labels" class="primary">Queue labels</button><a id="png-export" href="/api/label-preview?ref=${encodeURIComponent(refs[0])}&download=1">Download PNG</a><a id="svg-export" href="/api/label-preview?ref=${encodeURIComponent(refs[0])}&format=svg">Exact size SVG</a><button id="labels-queue" class="secondary">Printer and queue</button></div><p id="form-error" role="alert"></p>`,
   );
   const key = crypto.randomUUID();
   let submitted = false,
@@ -600,8 +587,13 @@ async function printLabels(refs) {
 }
 async function printerPanel() {
   const [p, q] = await Promise.all([api("printer"), api("print-jobs")]);
+  const localTime = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
+  function printerReport(printer) {
+    const when = printer.last_check ? "Last printer check " + localTime.format(new Date(printer.last_check)) + ". " : "";
+    return when + printer.status.detail;
+  }
   modal(
-    `<h2>Brother PT-P750W</h2><p>${p.configured ? "Private printer connection configured" : "Printer connection awaits commissioning"}</p><p>24 mm is the maximum tape width. The print head is 128 dots, about 18 mm high.</p><div class="actions"><button id="printer-check">Check connection and cassette</button><button id="printer-test">Preview test label</button><button id="queue-refresh" class="secondary">Refresh</button></div><p id="printer-status" role="status">${esc(p.status.detail || (p.status.status?.Status ? "Reported tape: " + p.status.status.Status.MediaWidthMM + " mm. " + (p.status.status.Status.Errors?.length ? p.status.status.Status.Errors.join(", ").replaceAll("-", " ") : "No device error reported.") : "Connection and cassette have not been checked."))}</p>${
+    `<h2>Brother PT-P750W</h2><p>${p.configured ? "Private printer connection configured" : "Printer connection awaits commissioning"}</p><p>24 mm is the maximum tape width. The print head is 128 dots, about 18 mm high.</p><div class="actions"><button id="printer-check">Check connection and cassette</button><button id="printer-test">Preview test label</button><button id="queue-refresh" class="secondary">Refresh</button></div><p id="printer-status" role="status">${esc(printerReport(p))}</p>${
       me.owner
         ? `<form id="printer-settings"><label>TZe tape width<select name="tape_mm"><option value="24" ${p.tape_mm === 24 ? "selected" : ""}>24 mm</option><option value="18" ${p.tape_mm === 18 ? "selected" : ""}>18 mm</option></select></label><label>Cut option<select name="finishing">${[
             ["single-full", "Cut each label"],
@@ -616,7 +608,7 @@ async function printerPanel() {
               "",
             )}</select></label><button>Save tape settings</button></form>`
         : ""
-    }<h3>Print queue</h3><p>Queued jobs can be cancelled. Sending cannot reliably be cancelled. An uncertain job is never automatically printed again.</p><p id="queue-live" role="status">Queue updates automatically.</p><div id="printer-jobs"></div>}`,
+    }<h3>Print queue</h3><p>Earlier jobs clear at ${esc(p.cleanup_time)} (${esc(p.cleanup_zone)}). An active job finishes first. Check the physical labels before reprinting an uncertain job.</p><p id="queue-live" role="status">Queue updates automatically.</p><div id="printer-jobs"></div>`,
   );
   $("#printer-check").onclick = guard(async () => {
     await api("printer", { action: "check" });
@@ -637,6 +629,12 @@ async function printerPanel() {
   let busy = false,
     acting = false,
     lastRows = "";
+  function jobTitle(labels) {
+    const counts = new Map();
+    for (const label of labels) counts.set(label.code, (counts.get(label.code) || 0) + 1);
+    return [...counts].map(([code, count]) => esc(code) + (count > 1 ? " × " + count : "")).join(", ");
+  }
+  let lastStates = new Map();
   const showJobs = (q) => {
     const serialised = JSON.stringify(q.jobs);
     if (serialised === lastRows) return;
@@ -644,7 +642,12 @@ async function printerPanel() {
     const focused = region.contains(document.activeElement)
       ? document.activeElement.dataset
       : null;
-    region.innerHTML = `${q.jobs.map((j) => `<article class="c313-card"><h3>${j.labels.map((x) => esc(x.code)).join(", ")}</h3><p><strong>${esc(j.state.replaceAll("_", " "))}</strong></p><p>${esc(j.detail)}</p><small>${esc(j.created)}</small><div class="actions">${["queued", "held"].includes(j.state) ? `<button data-job="${j.id}" data-action="cancel">Cancel</button>` : ""}${j.state === "held" ? `<button data-job="${j.id}" data-action="resume">Resume</button>` : ""}${["sent_unconfirmed", "outcome_unknown"].includes(j.state) ? `<button data-job="${j.id}" data-action="confirm">I checked all labels</button>` : ""}${!["queued", "sending", "held"].includes(j.state) ? `<button data-job="${j.id}" data-action="reprint">Reprint deliberately</button>` : ""}</div></article>`).join("") || "<p>No jobs yet.</p>"}`;
+    region.innerHTML = `${q.jobs.map((j) => `<article class="c313-card"><h3>${jobTitle(j.labels)}</h3><p><strong>${esc(j.state_label)}</strong></p><p>${esc(j.detail)}</p><small><time datetime="${esc(j.created)}">${esc(localTime.format(new Date(j.created)))}</time></small><div class="actions">${["queued", "held"].includes(j.state) ? `<button data-job="${j.id}" data-action="cancel">Cancel</button>` : ""}${j.state === "held" ? `<button data-job="${j.id}" data-action="resume">Resume</button>` : ""}${["sent_unconfirmed", "outcome_unknown"].includes(j.state) ? `<button data-job="${j.id}" data-action="confirm">I checked all labels</button>` : ""}${!["queued", "sending", "held"].includes(j.state) ? `<button data-job="${j.id}" data-action="reprint" data-label-count="${new Set(j.labels.map((label) => label.ref || label.url)).size}">Reprint deliberately</button>` : ""}</div></article>`).join("") || "<p>No jobs yet.</p>"}`;
+    const changed = q.jobs.find((j) => lastStates.get(j.id) !== j.state);
+    if (lastStates.size && changed) {
+      $("#queue-live").textContent = (changed.labels[0]?.code || "Print job") + " · " + changed.state_label;
+    }
+    lastStates = new Map(q.jobs.map((j) => [j.id, j.state]));
     if (focused?.job) {
       const button = [...region.querySelectorAll("[data-job]")].find(
         (b) =>
@@ -657,15 +660,34 @@ async function printerPanel() {
   region.onclick = guard(async (event) => {
     const b = event.target.closest("[data-job]");
     if (!b || acting) return;
-    if (
-      ["reprint", "confirm"].includes(b.dataset.action) &&
-      !confirm(
-        b.dataset.action === "reprint"
-          ? "Inspect the printer first. Print another physical copy?"
-          : "Have you inspected every physical label in this job?",
-      )
-    )
+    if (b.dataset.action === "reprint") {
+      const key = crypto.randomUUID();
+      const id = b.dataset.job;
+      const maximum = Math.min(20, Math.floor(50 / Number(b.dataset.labelCount)));
+      modal(`<h2>Reprint labels</h2><p>Check the original labels at the printer before starting another job.</p>
+        <form id="reprint-form"><label>Copies of each label<input name="copies" type="number" min="1" max="${maximum}" value="${Math.min(3, maximum)}" required></label>
+        ${maximum < 20 ? `<p>This selection allows up to ${maximum} copies per label in one job.</p>` : ""}
+        <button class="primary">Print again</button><p id="form-error" role="alert"></p></form>`);
+      const form = $("#reprint-form");
+      let plan;
+      form.onsubmit = guard(async (e) => {
+        e.preventDefault();
+        const button = form.querySelector("button");
+        if (button.disabled) return;
+        button.disabled = true;
+        try {
+          plan ||= { action: "reprint", confirm: true, copies: Number(form.elements.copies.value) };
+          form.elements.copies.disabled = true;
+          await api("print-jobs/" + id, plan, key);
+          await printerPanel();
+        } catch (error) {
+          if ([400, 409].includes(error.status)) { plan = null; form.elements.copies.disabled = false; }
+          throw error;
+        } finally { button.disabled = false; }
+      });
       return;
+    }
+    if (b.dataset.action === "confirm" && !confirm("Have you inspected every physical label in this job?")) return;
     acting = true;
     b.disabled = true;
     try {
@@ -693,13 +715,17 @@ async function printerPanel() {
       ]);
       if (!dialog.open || !region.isConnected || acting) return;
       showJobs(latest);
-      if (printer.status.detail)
-        $("#printer-status").textContent = printer.status.detail;
-      $("#queue-live").textContent =
-        "Queue updated " + new Date().toLocaleTimeString("en-AU") + ".";
+      const report = printerReport(printer);
+      if ($("#printer-status").textContent !== report) $("#printer-status").textContent = report;
+      if ($("#queue-live").dataset.paused) {
+        $("#queue-live").textContent = "Queue updates resumed.";
+        delete $("#queue-live").dataset.paused;
+      }
     } catch (e) {
-      if (region.isConnected)
-        $("#queue-live").textContent = "Queue updates paused. " + e.message;
+      if (region.isConnected && !$("#queue-live").dataset.paused) {
+        $("#queue-live").textContent = "Queue updates paused. Use Refresh to check again.";
+        $("#queue-live").dataset.paused = "true";
+      }
       if ([401, 403, 409].includes(e.status)) clearInterval(timer);
     } finally {
       busy = false;
@@ -803,7 +829,7 @@ async function locationMove(code = null, ids = []) {
       });
       boxSelection.clear();
       closeDialog();
-      await renderPacking();
+      await nav("packing");
       notice("Move confirmed on the server. History retained.");
     });
   };
@@ -820,10 +846,12 @@ async function recentPanel(entity) {
   );
 }
 async function manifestPanel() {
-  const data = await api("moving-manifest");
+  const filter = designationFilter ? "?designation=" + designationFilter : "";
+  const data = await api("moving-manifest" + filter);
   modal(
-    `<div class="manifest"><h2>Stash moving manifest</h2><p>Generated ${esc(new Date().toLocaleString())}. Keep a protected copy for an outage.</p><div class="actions no-print"><button id="manifest-print">Print manifest</button><a href="/api/moving-manifest?format=csv">Download CSV</a><button id="manifest-json">Download JSON</button></div>${data.boxes.map((c) => `<article><h3>${esc(c.code)} · ${esc(c.name)} ${c.priority ? "· PRIORITY" : ""}</h3><p>${esc(c.location)} → ${esc(c.destination)} · ${esc(c.state)}</p><p>${esc(c.description)}</p><p>${esc(c.contents)}</p></article>`).join("") || "<p>No boxes yet.</p>"}</div>`,
+    `<div class="manifest"><h2>Stash moving manifest</h2><div class="no-print">${designationSelect("manifest-designation", designationFilter, true)}</div><p>Generated ${esc(new Date().toLocaleString())}. Keep a protected copy for an outage.</p><div class="actions no-print"><button id="manifest-print">Print manifest</button><a href="/api/moving-manifest?format=csv&designation=${encodeURIComponent(designationFilter)}">Download CSV</a><button id="manifest-json">Download JSON</button></div>${data.boxes.map((c) => `<article><h3>${esc(boxLabel(c))} · ${esc(designationNames[c.designation])} ${c.priority ? "· PRIORITY" : ""}</h3>${roomSummary(c)}<p>${esc(c.location)} · ${esc(c.state)}</p><p>${esc(c.description)}</p><p>${esc(c.contents)}</p></article>`).join("") || "<p>No boxes yet.</p>"}</div>`,
   );
+  $("#manifest-designation").onchange = guard(async (e) => { designationFilter = e.target.value; await manifestPanel(); });
   $("#manifest-print").onclick = () => window.print();
   $("#manifest-json").onclick = () =>
     download("stash-moving-manifest.json", data);
@@ -873,7 +901,7 @@ async function scanAny(callback = null) {
     if (x.tag) await openTag(x.tag.token);
     else if (x.box) {
       closeDialog();
-      await boxEditor(x.box.id);
+      await selectTub(x.box.code);
     } else if (x.location) await locationMove(x.location.code);
     else throw Error("Box or tag not found");
   });
