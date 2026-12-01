@@ -90,11 +90,23 @@ func TestChainedPageControlsAndOnlyOneFinalFeed(t *testing.T) {
 		png.Encode(&buf, im)
 		s := base64.StdEncoding.EncodeToString(buf.Bytes())
 		for _, finishing := range []string{"batch-half", "single-full", "single-half"} {
-			for _, count := range []int{1, 3} {
+			for _, count := range []int{1, 2, 3} {
 				r := Request{Images: []string{s, s, s}[:count], Tape: tape, Finishing: finishing}
 				pages, err := preparePages(context.Background(), r, profile, media)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if finishing == "batch-half" && count > 1 {
+					// The original Stash Chain option used this pinned preset. This
+					// compressible image also makes every raster byte comparable.
+					label := pt.NewImageLabel(im, pt.ImageOptions{SourceDPI: 180, Sizing: pt.ImageSizingExact, Threshold: 128})
+					legacy, err := pt.Prepare(context.Background(), pt.ModelPTP750W, []pt.Label{label, label, label}[:count], media, pt.PrintOptions{Finishing: pt.FinishBatchHalf, MarginMM: 2})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(bytes.Join(pages, nil), legacy.Payload()) {
+						t.Fatalf("%d mm, %d pages: original Chain byte stream changed", tape, count)
+					}
 				}
 				for i, page := range pages {
 					var advanced, mode byte = 0x08, 0x40
@@ -102,7 +114,7 @@ func TestChainedPageControlsAndOnlyOneFinalFeed(t *testing.T) {
 						mode, advanced = 0, 0x0c
 					}
 					if finishing == "batch-half" && count > 1 {
-						advanced = 0x0c
+						mode, advanced = 0, 0x0c
 					}
 					if !bytes.Contains(page, []byte{0x1b, 0x69, 0x4d, mode}) || !bytes.Contains(page, []byte{0x1b, 0x69, 0x4b, advanced}) {
 						t.Fatalf("unexpected cutter, %s page %d of %d", finishing, i+1, count)
@@ -253,7 +265,7 @@ func TestP750WPackBitsDriverExamplesAndExpansion(t *testing.T) {
 	}
 }
 
-func TestPreparedStripMatchesDriverControlsAndDecodesOriginalPixels(t *testing.T) {
+func TestPreparedStripUsesHalfCutOnEveryPageAndDecodesOriginalPixels(t *testing.T) {
 	profile, _ := pt.LookupModel(pt.ModelPTP750W)
 	for _, tape := range []int{18, 24} {
 		media, _ := pt.TZe(float64(tape))
@@ -292,9 +304,9 @@ func TestPreparedStripMatchesDriverControlsAndDecodesOriginalPixels(t *testing.T
 				marker = 0
 			}
 			header = append(header, 0x1b, 0x69, 0x61, 1, 0x1b, 0x69, 0x7a, 0x84, 0, byte(tape), 0, 0x0d, 1, 0, 0, marker, 0)
-			// Literal cutter sequence on BOTH pages of the P750W driver
-			// capture (raster reference, section 2.2.3, printed page 11).
-			header = append(header, 0x1b, 0x69, 0x4d, 0x40, 0x1b, 0x69, 0x41, 1, 0x1b, 0x69, 0x4b, 0x0c)
+			// Historical Chain mode requests half cut on every page. The sole
+			// final feed command below closes the strip even on its last page.
+			header = append(header, 0x1b, 0x69, 0x4d, 0, 0x1b, 0x69, 0x4b, 0x0c)
 			header = append(header, 0x1b, 0x69, 0x64, 14, 0, 0x4d, 2)
 			got := make([]byte, len(header))
 			if _, err := io.ReadFull(stream, got); err != nil || !bytes.Equal(header, got) {

@@ -106,8 +106,8 @@ func encodeP750WLine(line []byte) []byte {
 	return cmd
 }
 
-// Brother’s P750W driver capture uses identical cutter options on every
-// page of a half-cut strip. FF links pages and only the final 1A feeds.
+// Preserve the original FinishBatchHalf cutter controls for a multi-page
+// strip. Intermediate FFs link pages; a single final 1A feeds and finishes.
 func preparePages(ctx context.Context, r Request, profile pt.ModelProfile, media pt.Media) ([][]byte, error) {
 	if r.Finishing != "batch-half" && r.Finishing != "single-full" && r.Finishing != "single-half" {
 		return nil, errors.New("unsupported cut option")
@@ -149,8 +149,11 @@ func preparePages(ctx context.Context, r Request, profile pt.ModelProfile, media
 		opts := pt.PageOptions{MarginMM: 2, Compression: pt.CompressionPackBits}
 		switch r.Finishing {
 		case "batch-half":
-			opts.AutoCut, opts.PageCountCut = true, 1
-			opts.HalfCut = len(r.Images) > 1
+			if len(r.Images) > 1 {
+				opts.HalfCut = true
+			} else {
+				opts.AutoCut, opts.PageCountCut = true, 1
+			}
 		case "single-full":
 			opts.AutoCut, opts.PageCountCut = true, 1
 		case "single-half":
