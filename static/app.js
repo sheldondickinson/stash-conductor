@@ -125,6 +125,7 @@ function nav(t) {
 async function refresh() {
   const [c, i] = await Promise.all([api("containers"), api("items")]);
   tubs = c.containers;
+  packingChoices = c.packing_choices || null;
   items = i.items;
 }
 function header(kicker, title, subtitle) {

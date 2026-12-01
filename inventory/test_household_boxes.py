@@ -8,7 +8,7 @@ from django.db.migrations.loader import MigrationLoader
 from django.test import TestCase, TransactionTestCase
 
 from .box_names import NAMES
-from .models import Container, Event, Tag
+from .models import Container, Event, Location, Tag
 
 
 class HouseholdBoxTests(TestCase):
@@ -23,6 +23,75 @@ class HouseholdBoxTests(TestCase):
             content_type="application/json",
             HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
         )
+
+    def test_packing_choices_starters_and_saved_sources_are_distinct(self):
+        def choices(route="/api/containers"):
+            return self.client.get(route).json()["packing_choices"]
+
+        starters = choices()
+        self.assertIn("Books", starters["categories"])
+        self.assertIn("Bathroom", starters["rooms"])
+        self.assertEqual(starters["locations"], [])
+        house = Location.objects.create(code="L1", name="New place")
+        shelf = Location.objects.create(
+            code="L2", name="Cedar shelf", parent=house, notes="Private location note"
+        )
+        Location.objects.create(code="L3", name="CEDAR SHELF")
+        Location.objects.create(code="L4", name="kitchen")
+        Location.objects.create(code="L5", name="Music room")
+        box = self.post(
+            "containers",
+            category="books",
+            current_room="Music Room",
+            destination="Loft",
+            physical_location_id=str(shelf.id),
+            designation="storage",
+        ).json()["created"][0]["record"]
+        self.post(
+            "containers",
+            category="Model kits",
+            current_room="LOFT",
+            location="Behind the gate",
+            designation="storage",
+        )
+        filtered = self.client.get("/api/containers?designation=moving").json()
+        self.assertEqual(filtered["containers"], [])
+        values = filtered["packing_choices"]
+        self.assertEqual(choices(), values)
+        self.assertEqual(
+            values["categories"],
+            sorted(
+                (set(starters["categories"]) - {"Books"}) | {"books", "Model kits"},
+                key=str.casefold,
+            ),
+        )
+        self.assertEqual(
+            values["rooms"],
+            sorted(
+                (set(starters["rooms"]) - {"Kitchen"})
+                | {"kitchen", "Music Room", "Loft"},
+                key=str.casefold,
+            ),
+        )
+        self.assertEqual(values["locations"], ["Cedar shelf", "New place"])
+        room = values["locations"][1]
+        saved = self.post(
+            "containers/" + box["id"],
+            revision=box["revision"],
+            current_room=room,
+        ).json()["record"]
+        self.assertEqual(saved["current_room"], room)
+        self.assertEqual(saved["physical_location_id"], str(shelf.id))
+        self.assertEqual(saved["future_room"], "Loft")
+        self.assertIn(room, choices()["rooms"])
+        self.assertNotIn(room, choices()["locations"])
+
+    def test_packing_choices_include_all_saved_places(self):
+        Location.objects.bulk_create(
+            [Location(code=f"P{n:03}", name=f"Place {n:03}") for n in range(125)]
+        )
+        choices = self.client.get("/api/containers").json()["packing_choices"]
+        self.assertEqual(choices["locations"], [f"Place {n:03}" for n in range(125)])
 
     def test_shared_box_title_category_designation_and_label_identity(self):
         box = self.post(

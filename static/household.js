@@ -16,30 +16,196 @@ function designationSelect(name, value, all = false) {
     `<option value="${key}" ${value === key ? "selected" : ""}>${label}</option>`);
   return `<label>${all ? "Show boxes" : "Box is for"}<select name="${name}" id="${name}">${all ? '<option value="">Moving and storage</option>' : ""}${options.join("")}</select></label>`;
 }
-function categoryField(value, listId = "category-options") {
-  const values = new Set(["Kitchen", "Clothing", "Books", "Electronics", "Tools", "Decorations",
-    ...tubs.map((box) => box.category).filter(Boolean)]);
-  return `<label>Category<input name="category" maxlength="160" list="${listId}" value="${esc(value)}" placeholder="Choose or type a category"></label>
-    <datalist id="${listId}">${[...values].sort().map((v) => `<option value="${esc(v)}"></option>`).join("")}</datalist>`;
+let packingChoices = null;
+let openPackingChoice = null;
+let packingPointerDown = false;
+
+function choiceField(id, label, kind, value, attributes, hint = "") {
+  const browse = kind === "categories" ? "Browse categories" : "Browse " + label.toLowerCase() + "s";
+  return `<div class="packing-choice" data-choice="${kind}"><label id="${id}-label" for="${id}-input">${label}</label>
+    <div class="choice-control"><input id="${id}-input" ${attributes} role="combobox" aria-autocomplete="list" aria-expanded="false"
+      aria-controls="${id}-list" ${hint ? `aria-describedby="${hint}"` : ""} maxlength="160" autocomplete="off"
+      placeholder="Choose or type" value="${esc(value)}">
+      <button type="button" class="secondary choice-browse" aria-label="${browse}" aria-haspopup="listbox" aria-controls="${id}-list" aria-expanded="false">Browse</button></div>
+    <div id="${id}-list" role="listbox" aria-labelledby="${id}-label" hidden></div></div>`;
+}
+function categoryField(value, id = "category-options") {
+  return choiceField(id, "Category", "categories", value, 'name="category"');
 }
 function roomFields(box, id) {
-  const rooms = new Set(["Bedroom", "Dining room", "Garage", "Kitchen", "Laundry", "Living room", "Office",
-    ...tubs.flatMap((c) => [c.current_room, c.future_room]).filter(Boolean)]);
   const current = box.current_room || "";
   // Unsubmitted drafts from the original room field may carry only destination.
   const override = Object.hasOwn(box, "future_room_override") ? box.future_room_override : box.destination;
   return `<fieldset id="${id}" class="room-fields" data-follows="${!override}"><legend>Rooms</legend>
-    <label>Current room<input name="current_room" maxlength="160" list="${id}-rooms" placeholder="Choose or type a room" value="${esc(current)}"></label>
-    <label>Future room<input data-future-room maxlength="160" list="${id}-rooms" value="${esc(override || current)}" aria-describedby="${id}-hint"></label>
-    <datalist id="${id}-rooms">${[...rooms].sort().map((room) => `<option value="${esc(room)}"></option>`).join("")}</datalist>
-    <div class="room-follow"><small id="${id}-hint" role="status"></small>
+    ${choiceField(id + "-current", "Current room", "rooms", current, 'name="current_room"')}
+    ${choiceField(id + "-future", "Future room", "rooms", override || current, "data-future-room", id + "-hint")}
+    <div class="room-follow"><small id="${id}-hint" data-room-hint role="status"></small>
     <button type="button" class="link" data-follow-room>Use current room</button></div></fieldset>`;
 }
+
+function bindPackingChoices(form) {
+  form.querySelectorAll(".packing-choice").forEach((field) => {
+    const input = field.querySelector("input");
+    const browse = field.querySelector("button");
+    const browseLabel = browse.getAttribute("aria-label");
+    const list = field.querySelector('[role="listbox"]');
+    const categories = field.dataset.choice === "categories";
+    const starters = categories ? ["Books", "Clothing", "Decorations", "Electronics", "Kitchen", "Tools"] :
+      ["Bedroom", "Dining room", "Garage", "Kitchen", "Laundry", "Living room", "Office"];
+    let activeIndex = -1;
+    let matches = [];
+    let optionNodes = [];
+    let filtered = false;
+    let choosing = false;
+
+    function close() {
+      if (openPackingChoice?.field !== field) return;
+      openPackingChoice = null;
+      input.setAttribute("aria-expanded", "false");
+      browse.setAttribute("aria-expanded", "false");
+      browse.textContent = "Browse";
+      browse.setAttribute("aria-label", browseLabel);
+      input.removeAttribute("aria-activedescendant");
+      list.hidden = true;
+    }
+    // The software keyboard shrinks the visual viewport on iOS even when the
+    // layout viewport stays tall. Keep the input and its in-flow list together.
+    function reveal() {
+      if (list.hidden || !field.isConnected || packingPointerDown) return;
+      const viewport = window.visualViewport;
+      const top = viewport?.offsetTop || 0;
+      const height = viewport?.height || window.innerHeight;
+      list.style.maxHeight = Math.min(192, Math.max(48, Math.floor(height / 3))) + "px";
+      const overflow = list.getBoundingClientRect().bottom + 8 - top - height;
+      const available = field.getBoundingClientRect().top - top - 8;
+      if (overflow > 0 && available > 0) (field.closest("dialog") || window).scrollBy(0, Math.min(overflow, available));
+    }
+    function open(query) {
+      const opening = openPackingChoice?.field !== field;
+      if (opening) openPackingChoice?.close();
+      openPackingChoice = { field, close, reveal };
+      const catalog = packingChoices?.[field.dataset.choice];
+      const values = catalog ? [...catalog] : [...starters, ...tubs.flatMap((box) =>
+        categories ? [box.category] : [box.current_room, box.future_room])];
+      values.push(input.defaultValue);
+      if (input.hasAttribute("data-future-room")) values.push(form.elements.current_room.value);
+      const choices = new Map();
+      for (const value of values) {
+        const name = value?.trim();
+        if (name && !choices.has(name.toLocaleLowerCase())) choices.set(name.toLocaleLowerCase(), name);
+      }
+      const locations = new Map();
+      if (!categories) {
+        for (const name of packingChoices?.locations || places.map((place) => place.name)) {
+          const key = name.trim().toLocaleLowerCase();
+          if (key && !choices.has(key) && !locations.has(key)) locations.set(key, name.trim());
+        }
+      }
+      const typed = query.trim();
+      const search = typed.toLocaleLowerCase();
+      filtered = Boolean(typed);
+      const matching = (values) => [...values].filter((value) => value.toLocaleLowerCase().includes(search))
+        .sort((a, b) => a.localeCompare(b));
+      const known = matching(choices.values());
+      const namedPlaces = matching(locations.values());
+      const custom = typed && !choices.has(search) && !locations.has(search);
+      matches = [];
+      const option = (value, caption = value) => {
+        const index = matches.push(value) - 1;
+        const selected = !filtered && input.value === value;
+        return `<div id="${list.id}-${index}" role="option" aria-selected="${selected}" data-option="${index}">${esc(caption)}</div>`;
+      };
+      const group = (label, values) => values.length
+        ? `<div role="group" aria-label="${label}"><div class="choice-group" aria-hidden="true">${label}</div>${values.map((v) => option(v)).join("")}</div>` : "";
+      activeIndex = -1;
+      input.removeAttribute("aria-activedescendant");
+      list.innerHTML = (namedPlaces.length ? group("Rooms", known) + group("Saved locations", namedPlaces) : known.map((v) => option(v)).join("")) +
+        (custom ? option(typed, "Use “" + typed + "”") : "");
+      optionNodes = list.querySelectorAll('[role="option"]');
+      list.scrollTop = 0;
+      list.hidden = false;
+      input.setAttribute("aria-expanded", "true");
+      browse.setAttribute("aria-expanded", "true");
+      browse.textContent = filtered ? "Browse" : "Close";
+      browse.setAttribute("aria-label", filtered ? browseLabel : browseLabel.replace("Browse", "Close list of"));
+      if (opening) requestAnimationFrame(reveal);
+    }
+    function choose(index) {
+      const value = matches[index];
+      if (value === undefined) return;
+      input.value = value;
+      // Send an edit even when the chosen future room equals the current room.
+      // Choosing it explicitly pins it there if the current room changes later.
+      choosing = true;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      choosing = false;
+      close();
+    }
+    function move(index) {
+      if (!matches.length) return;
+      list.querySelector('[aria-selected="true"]')?.setAttribute("aria-selected", "false");
+      activeIndex = Math.max(0, Math.min(index, matches.length - 1));
+      const option = optionNodes[activeIndex];
+      option.setAttribute("aria-selected", "true");
+      input.setAttribute("aria-activedescendant", option.id);
+      if (option.offsetTop < list.scrollTop) list.scrollTop = option.offsetTop;
+      else if (option.offsetTop + option.offsetHeight > list.scrollTop + list.clientHeight)
+        list.scrollTop = option.offsetTop + option.offsetHeight - list.clientHeight;
+    }
+
+    input.addEventListener("focus", () => { if (list.hidden && !packingPointerDown) open(""); });
+    input.addEventListener("click", () => { if (list.hidden) open(""); });
+    input.addEventListener("input", () => { if (!choosing) open(input.value); });
+    browse.onclick = () => {
+      browse.focus({ preventScroll: true });
+      if (list.hidden || filtered) open("");
+      else close();
+    };
+    list.onmousedown = (event) => event.preventDefault();
+    list.onclick = (event) => {
+      const option = event.target.closest("[data-option]");
+      if (!option) return;
+      choose(Number(option.dataset.option));
+      browse.focus({ preventScroll: true });
+    };
+    field.addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (list.hidden) open("");
+        input.focus({ preventScroll: true });
+        const next = event.key === "ArrowDown" ? activeIndex + 1 : activeIndex < 0 ? matches.length - 1 : activeIndex - 1;
+        move(next);
+      } else if (event.key === "Escape" && !list.hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      } else if (event.key === "Enter" && event.target === input && !list.hidden) {
+        event.preventDefault();
+        if (activeIndex >= 0) choose(activeIndex);
+        else close(); // Keep the free text already in the form.
+      }
+    });
+  });
+}
+
+// Collapsing an in-flow list between pointerdown and click moves lower
+// controls out from under a finger. Let the original control activate first.
+document.addEventListener("pointerdown", () => { packingPointerDown = true; }, true);
+for (const eventName of ["click", "pointercancel", "keydown"])
+  document.addEventListener(eventName, () => { packingPointerDown = false; }, true);
+function dismissOtherPackingChoice(event) {
+  if (!packingPointerDown && openPackingChoice && !openPackingChoice.field.contains(event.target)) openPackingChoice.close();
+}
+document.addEventListener("click", dismissOtherPackingChoice);
+document.addEventListener("focusin", dismissOtherPackingChoice);
+window.visualViewport?.addEventListener("resize", () => openPackingChoice?.reveal());
+
 function bindRoomFields(group) {
   const current = group.querySelector('[name="current_room"]');
   const future = group.querySelector("[data-future-room]");
   const reset = group.querySelector("[data-follow-room]");
-  const hint = group.querySelector("[role=status]");
+  const hint = group.querySelector("[data-room-hint]");
   let follows = group.dataset.follows === "true";
   const showMode = () => {
     hint.textContent = follows ? "Future room follows the current room." : "Future room is set separately.";
@@ -47,7 +213,8 @@ function bindRoomFields(group) {
   };
   current.addEventListener("input", () => { if (follows) future.value = current.value; });
   future.addEventListener("input", () => {
-    if (follows) { follows = false; showMode(); }
+    follows = !future.value.trim();
+    showMode();
   });
   const relink = () => {
     follows = true;
@@ -55,8 +222,8 @@ function bindRoomFields(group) {
     showMode();
     group.dispatchEvent(new Event("input", { bubbles: true }));
   };
-  future.addEventListener("blur", () => { if (!future.value.trim()) relink(); });
-  reset.onclick = () => { relink(); future.focus(); };
+  future.addEventListener("blur", () => { if (follows && !future.value.trim()) future.value = current.value; });
+  reset.onclick = () => { relink(); future.closest(".packing-choice").querySelector("button").focus({ preventScroll: true }); };
   showMode();
   return () => ({
     current_room: current.value.trim(),
@@ -108,6 +275,7 @@ async function renderBox() {
   renderContents();
   let revision = box.revision;
   const form = $("#quick-box-form");
+  bindPackingChoices(form);
   const readRooms = bindRoomFields($("#quick-rooms"));
   form.onsubmit = guard(async (event) => {
     event.preventDefault();
@@ -122,6 +290,9 @@ async function renderBox() {
       tubs = tubs.map((c) => c.id === box.id ? record : c);
       if (!form.isConnected) return;
       updateBoxHeading(record);
+      form.elements.category.defaultValue = record.category || "";
+      form.elements.current_room.defaultValue = record.current_room || "";
+      form.querySelector("[data-future-room]").defaultValue = record.future_room || "";
       status.textContent = "Box details saved.";
     } catch (error) {
       status.textContent = error.message;
@@ -212,6 +383,6 @@ function renderHouseholdHelp() {
     <li><h2>Open the box</h2><p>Point your phone camera at the QR code and tap the link. A linked NFC sticker opens the same box. You can also tap <strong>Scan</strong> in Stash and type the code on the label.</p></li>
     <li><h2>Pack an item</h2><p>Under <strong>Add an item</strong>, type a few words you would search for later, such as “blue mixing bowl”. Add a photo if that helps, then tap <strong>Add item</strong>. The box stays open for the next item. Check <strong>Contents</strong> to see what has been saved.</p></li>
     <li><h2>Correct the contents</h2><p>Next to an item, tap <strong>Edit</strong> to change its description or photo. Tap <strong>Remove</strong> if the record was added by mistake. If you take an item out to use it, tap its name and choose <strong>Take out</strong> to keep track of it.</p></li>
-    <li><h2>Choose where the box belongs</h2><p>Under <strong>Box details</strong>, add a short title and choose or type a category. Choose <strong>Moving</strong> for boxes going to your next home, or <strong>Long-term storage</strong> for boxes you plan to keep packed. Choose or type a <strong>Current room</strong>. The <strong>Future room</strong> follows it. If the box will go elsewhere, type that room under Future room. Tap <strong>Use current room</strong> to link them again. Tap <strong>Save box details</strong>.</p></li>
+    <li><h2>Choose where the box belongs</h2><p>Under <strong>Box details</strong>, add a short title. Tap <strong>Browse</strong> beside a category or room to see the choices. You can also type to narrow the list or enter a new name. Choose <strong>Moving</strong> for boxes going to your next home, or <strong>Long-term storage</strong> for boxes you plan to keep packed. Choose or type a <strong>Current room</strong>. The <strong>Future room</strong> follows it. If the box will go elsewhere, choose or type that room under Future room. Tap <strong>Use current room</strong> to link them again. Tap <strong>Save box details</strong>.</p></li>
     <li><h2>Find what you packed</h2><p>Tap <strong>Find</strong> and search for the item, box name, title or room. Use <strong>Show boxes</strong> to narrow results to moving or storage. Open the result to check its location or see the box contents.</p></li></ol><a href="/packing">Open packing</a></article>`;
 }

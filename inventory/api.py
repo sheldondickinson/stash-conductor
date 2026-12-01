@@ -274,14 +274,17 @@ def me(r):
 @api
 def containers(r):
     if r.method == "GET":
-        from .moving import designation
+        from .moving import designation, packing_choices
 
         rows = Container.objects.annotate(
             item_count=Count("item", filter=Q(item__status="stored"))
         ).order_by("code")
         if r.GET.get("designation"):
             rows = rows.filter(designation=designation(r.GET["designation"]))
-        return {"containers": [cdata(c) for c in rows]}
+        return {
+            "containers": [cdata(c) for c in rows],
+            "packing_choices": packing_choices(),
+        }
     if r.method != "POST":
         raise Problem("Method not allowed", 405)
     p = r.payload

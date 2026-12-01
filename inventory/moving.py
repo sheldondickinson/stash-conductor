@@ -3,6 +3,7 @@
 import csv
 import io
 import secrets
+import unicodedata
 from datetime import date
 from urllib.parse import urlsplit
 
@@ -14,6 +15,64 @@ from .api import Problem, api, cdata, event, revision, text
 from .models import Container, Event, Location, Tag, TagBatch
 
 STATES = ("empty", "partly_packed", "sealed", "in_transit", "stored", "unpacked")
+STARTER_CATEGORIES = (
+    "Bedding",
+    "Books",
+    "Clothing",
+    "Decorations",
+    "Documents",
+    "Electronics",
+    "Kitchen",
+    "Tools",
+    "Toys",
+)
+STARTER_ROOMS = (
+    "Bathroom",
+    "Bedroom",
+    "Dining room",
+    "Garage",
+    "Hallway",
+    "Kitchen",
+    "Laundry",
+    "Living room",
+    "Office",
+)
+
+
+def packing_choices():
+    """Build form choices from saved household values, independent of list filters."""
+    categories, rooms, locations = {}, {}, {}
+
+    def remember(choices, value):
+        value = value.strip()
+        if value:
+            key = unicodedata.normalize("NFC", value).casefold()
+            choices.setdefault(key, value)
+
+    for category, current, future in Container.objects.order_by("code").values_list(
+        "category", "current_room", "destination"
+    ):
+        remember(categories, category)
+        remember(rooms, current)
+        remember(rooms, future)
+    for name in Location.objects.order_by("code").values_list("name", flat=True):
+        remember(locations, name)
+    for category in STARTER_CATEGORIES:
+        remember(categories, category)
+    for room in STARTER_ROOMS:
+        remember(rooms, locations.get(room.casefold(), room))
+    # A location can be a property, room or shelf. Offer its name separately
+    # for deliberate selection unless the same room is already available.
+    for key in rooms:
+        locations.pop(key, None)
+    return {
+        name: [values[key] for key in sorted(values)]
+        for name, values in (
+            ("categories", categories),
+            ("rooms", rooms),
+            ("locations", locations),
+        )
+    }
 
 
 def ancestry(obj, field="parent"):

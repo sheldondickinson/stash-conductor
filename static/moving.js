@@ -150,6 +150,7 @@ async function boxEditor(id = null, tag = null) {
         "",
       )}</select></label><div class="actions">${["fragile", "heavy", "priority"].map((f) => `<label class="check"><input type="checkbox" name="${f}" ${c[f] ? "checked" : ""}>${f === "priority" ? "Priority unpacking" : f[0].toUpperCase() + f.slice(1)}</label>`).join("")}</div><label>Keywords<input name="keywords" value="${esc(c.keywords)}"></label><label>Storage notes<textarea name="storage_notes">${esc(c.storage_notes)}</textarea></label><label>Review date, optional<input name="review_date" type="date" value="${esc(c.review_date)}"></label></details><p id="box-draft-status" role="status">Draft saves on this device as you type.</p><button id="box-save" class="primary full">Save box</button><p id="form-error" role="alert"></p></form>${id ? '<div class="actions"><button id="box-paper">Download A4 labels</button><button id="box-label">Brother label</button><button id="box-tags" class="secondary">Tags</button><button id="box-history" class="secondary">History</button></div>' : ""}`,
   );
+  bindPackingChoices($("#box-form"));
   const readRooms = bindRoomFields($("#editor-rooms"));
   let photoData = c.photo?.startsWith("data:") ? c.photo : "";
   const value = () => {
