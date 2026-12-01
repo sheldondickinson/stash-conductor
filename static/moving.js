@@ -130,7 +130,7 @@ async function boxEditor(id = null, tag = null) {
         description: "",
       };
   const draftKey = "box:" + (id || tag?.token || "new") + ":" + me.namespace;
-  let saved = (await drafts()).find((d) => d.id === draftKey),
+  let saved = await readDraft(draftKey),
     c = saved?.value || current;
   let key = saved?.operation_id || crypto.randomUUID();
   let submittedPayload = saved?.submitted_payload || null;

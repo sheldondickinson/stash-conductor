@@ -10,6 +10,10 @@ Apple documents background NDEF URI reading on supported iPhones. After the noti
 
 Use the same Safari profile or Home Screen installation when you return. After signing in, close it, reopen it and rescan a box after five minutes. A renewable session can last 14 days. Safari and the Home Screen app may each ask you to sign in the first time. Private Browsing and clearing website data can end a session sooner. The **How to use Stash** link in the app includes the phone packing steps.
 
+## When an item is still pending
+
+Keep the box open in the same Safari profile or Home Screen app. A pending row means the phone still has the draft. When the connection returns, tap **Retry pending items**. If other pages open but photo uploads keep stopping on Wi-Fi, try mobile data and tap Retry in that same box. Check **Contents** for the item and its photo. Reusing the draft keeps its original save ID. Signing out or clearing website data can erase pending drafts.
+
 ## Physical acceptance
 
 On each household phone, record its model and iOS version. Sign out, scan a prepared tag, sign in and confirm the intended box opens. Repeat while signed in, from mobile data, and with the installed Home Screen app both cold and already running. Check a second tag to catch stale destinations. Test the final QR and NFC mounting position and note required notification taps. These are physical acceptance checks, not outcomes established by desktop browser tests.

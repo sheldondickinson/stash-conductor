@@ -20,6 +20,7 @@ let me,
   db,
   currentDraft = null,
   sending = false,
+  uploadingDraftId = null,
   flushRequested = false,
   selected = new Set(),
   stream = null;
@@ -44,18 +45,23 @@ function notice(message, error = false) {
   $("#notice").className = error ? "error" : "";
 }
 async function api(path, data, key) {
-  const r = await fetch("/api/" + path, {
-    method: data ? "POST" : "GET",
-    credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      "X-CSRFToken": me?.csrf || "",
-      "X-Stash-User": me ? String(me.id) : "",
-      "Idempotency-Key": key || crypto.randomUUID(),
-    },
-    ...(data ? { body: JSON.stringify(data) } : {}),
-  });
-  let out = await r.json();
+  let r;
+  try {
+    r = await fetch("/api/" + path, {
+      method: data ? "POST" : "GET",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRFToken": me?.csrf || "",
+        "X-Stash-User": me ? String(me.id) : "",
+        "Idempotency-Key": key || crypto.randomUUID(),
+      },
+      ...(data ? { body: JSON.stringify(data) } : {}),
+    });
+  } catch {
+    throw Error("The connection to Stash was interrupted.");
+  }
+  const out = await r.json().catch(() => null);
   if (!r.ok) {
     if (r.status === 401) {
       notice(
@@ -67,10 +73,13 @@ async function api(path, data, key) {
       signin.textContent = "Sign in";
       $("#notice").append(" ", signin);
     }
-    const error = Error(out.error || "Request failed");
+    const fallback = r.status === 413 ? "The upload service rejected the size of this request." :
+      r.status === 401 ? "Sign in again to continue." : "Stash could not complete the request.";
+    const error = Error(out?.error || fallback + " (HTTP " + r.status + ")");
     error.status = r.status;
     throw error;
   }
+  if (out === null) throw Error("Stash did not return a confirmation.");
   return out;
 }
 function openDB() {
@@ -86,16 +95,40 @@ function store(method, arg) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(
       "drafts",
-      method === "getAll" ? "readonly" : "readwrite",
+      method === "get" ? "readonly" : "readwrite",
     );
     const q = tx.objectStore("drafts")[method](arg);
     tx.oncomplete = () => resolve(q.result);
     tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || Error("Device storage was interrupted."));
   });
 }
-const drafts = async () =>
-  (await store("getAll")).filter((d) => d.namespace === me.namespace);
+// Version 1 contains full-resolution data URLs, including previous captures.
+// Never materialise the entire household photo roll just to list or retry it.
+function draftSummaries() {
+  return new Promise((resolve, reject) => {
+    const summaries = [];
+    const tx = db.transaction("drafts", "readonly");
+    const request = tx.objectStore("drafts").openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      const d = cursor.value;
+      if (d.namespace === me.namespace) summaries.push({
+        id: d.id, kind: d.kind, state: d.state, created: d.created, container_id: d.container_id,
+        title: d.title, error: d.error, event: d.event, hasPhoto: Boolean(d.photo || d.serverPhoto),
+        serverPhoto: d.serverPhoto,
+      });
+      cursor.continue();
+    };
+    tx.oncomplete = () => resolve(summaries);
+    tx.onabort = () => reject(tx.error || Error("Device storage was interrupted."));
+  });
+}
+async function readDraft(id) {
+  const d = await store("get", id);
+  return d?.namespace === me.namespace ? d : null;
+}
 function tub(id) {
   return tubs.find((c) => c.id === id);
 }
@@ -252,11 +285,10 @@ async function captureForm() {
       '<p class="muted">Select or scan a tub to start. Your saved drafts keep their original tub.</p>';
     return;
   }
-  const all = (await drafts()).filter((d) => !d.kind);
+  const editing = (await draftSummaries()).find((d) => !d.kind && d.container_id === c.id && d.state === "editing");
+  const previous = editing && await readDraft(editing.id);
   if (!area.isConnected || active !== c.id) return;
-  currentDraft = all.find(
-    (d) => d.container_id === active && d.state === "editing",
-  ) || {
+  currentDraft = previous?.state === "editing" ? previous : {
     id: crypto.randomUUID(),
     namespace: me.namespace,
     container_id: active,
@@ -278,24 +310,28 @@ async function captureForm() {
   const save = area.querySelector("#save-next");
   const preview = area.querySelector("#photo-preview");
   $("#capture-quantity").oninput = async () => {
+    if (draft.state !== "editing") return;
     draft.quantity = Number($("#capture-quantity").value) || null;
     await persist(draft);
   };
   $("#description").oninput = async () => {
+    if (draft.state !== "editing") return;
     draft.title = $("#description").value;
     await persist(draft);
   };
   $("#photo").onchange = async () => {
-    let file = $("#photo").files[0];
+    const input = area.querySelector("#photo");
+    const file = input.files[0];
     if (!file) return;
     if (file.size > 20 * 1024 * 1024) {
       notice("Please use a photo under 20 MB.", true);
       return;
     }
+    input.disabled = true;
     save.disabled = true;
     try {
       draft.photo = await fileData(file);
-      await persist(draft);
+      if (!(await persist(draft))) return;
       preview.innerHTML =
         `<img class="preview" src="${draft.photo}" alt="Pending capture">`;
     } catch (e) {
@@ -304,6 +340,7 @@ async function captureForm() {
         true,
       );
     } finally {
+      input.disabled = false;
       save.disabled = false;
     }
   };
@@ -327,14 +364,14 @@ async function captureForm() {
       $("#description")?.focus({preventScroll: true});
     }
     renderDrafts();
-    flushDrafts();
+    flushDrafts({ newCapturesOnly: true });
   };
 }
 async function persist(d) {
   try {
-    await store("put", structuredClone(d));
-    if ($("#draft-state"))
-      $("#draft-state").textContent = "Pending on this device";
+    await store("put", d);
+    if (currentDraft === d && $("#draft-state"))
+      $("#draft-state").textContent = d.state === "editing" ? "Draft kept on this device. Tap Add item to save." : "Queued on this device.";
     return true;
   } catch (e) {
     notice(
@@ -347,17 +384,21 @@ async function persist(d) {
 async function renderDrafts() {
   const el = $("#draft-list");
   if (!el) return;
-  const all = (await drafts())
+  const all = (await draftSummaries())
     .filter((d) => !d.kind && d.state !== "editing" &&
       (tab !== "box" || (d.container_id === active && d.state !== "saved")))
     .sort((a, b) => b.created - a.created);
-  el.innerHTML =
-    all
-      .map(
-        (d) =>
-          `<div class="saved-row">${d.photo ? `<img src="${d.photo}" alt="">` : ""}<div><strong>${esc(d.title || "Unidentified item")}</strong><br><small>${esc(tub(d.container_id)?.code || "Original tub")} · ${d.state === "saved" ? "Saved on server" : d.state === "failed" ? "Failed — " + esc(d.error) : "Pending on this device"}</small></div>${d.state === "saved" ? `<button class="link" data-undo="${d.event}" data-draft="${d.id}">Undo</button>` : ""}</div>`,
-      )
-      .join("") || (tab === "box" ? "" : '<p class="muted">Your captures will appear here.</p>');
+  if (!el.isConnected) return;
+  el.innerHTML = all.map((d) => {
+    const status = d.state === "saved" ? "Saved in Stash" : d.id === uploadingDraftId ? "Sending to Stash…" :
+      d.state === "failed" ? captureError(d.error) : "Pending on this device";
+    return `<div class="saved-row">
+      ${d.serverPhoto ? `<img loading="lazy" src="${esc(thumb(d.serverPhoto))}" alt="">` : ""}
+      <div><strong>${esc(d.title || "Unidentified item")}</strong><br><small>${esc(tub(d.container_id)?.code || "Original box")} ·
+      <span data-upload-state="${esc(d.id)}">${esc(status)}</span></small></div>
+      ${d.hasPhoto && !d.serverPhoto ? `<button type="button" class="link" data-view-draft-photo="${esc(d.id)}">View photo</button>` : ""}
+      ${d.state === "saved" ? `<button class="link" data-undo="${esc(d.event)}" data-draft="${esc(d.id)}">Undo</button>` : ""}</div>`;
+  }).join("") || (tab === "box" ? "" : '<p class="muted">Your captures will appear here.</p>');
   if (tab === "box" && all.length) {
     const retry = document.createElement("button");
     retry.className = "link";
@@ -365,6 +406,18 @@ async function renderDrafts() {
     retry.onclick = flushDrafts;
     el.append(retry);
   }
+  el.querySelectorAll("[data-view-draft-photo]").forEach((button) => {
+    button.onclick = guard(async () => {
+      const d = await readDraft(button.dataset.viewDraftPhoto);
+      if (!d?.photo && !d?.serverPhoto) { await renderDrafts(); return; }
+      modal("<h2>Item photo</h2>");
+      const image = document.createElement("img");
+      image.className = "detail-photo";
+      image.alt = d.title || "Item photo";
+      image.src = d.photo || thumb(d.serverPhoto);
+      $("#dialog-content").append(image);
+    });
+  });
   el.querySelectorAll("[data-undo]").forEach(
     (b) =>
       (b.onclick = async () => {
@@ -380,52 +433,89 @@ async function renderDrafts() {
       }),
   );
 }
-async function flushDrafts() {
-  if (!navigator.onLine) return;
+function captureError(message) {
+  if (!message || /^(Load failed|Failed to fetch|NetworkError when attempting to fetch resource\.?)$/i.test(message))
+    return "No save confirmation. Keep this draft on this device and retry.";
+  return message;
+}
+
+// A second tab may already have saved or removed this capture. Never revive
+// a deleted entry or overwrite a confirmed receipt with a later network error.
+function updateUpload(id, patch) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("drafts", "readwrite");
+    const rows = tx.objectStore("drafts");
+    const get = rows.get(id);
+    get.onsuccess = () => {
+      const d = get.result;
+      if (d?.namespace === me.namespace && !d.kind && ["pending", "failed"].includes(d.state))
+        rows.put(Object.assign(d, patch));
+    };
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error || Error("Device storage was interrupted."));
+  });
+}
+
+async function flushDrafts({ newCapturesOnly = false } = {}) {
+  if (!me || !db) return;
+  if (!navigator.onLine) { notice("Drafts are kept on this device. Reconnect to send them."); return; }
   if (sending) {
-    flushRequested = true;
+    if (newCapturesOnly) flushRequested = true;
     return;
   }
   sending = true;
   flushRequested = false;
   try {
-    for (const d of await drafts()) {
-      if (d.kind || !["pending", "failed"].includes(d.state)) continue;
+    const queue = (await draftSummaries()).filter((d) => !d.kind && (d.state === "pending" || (!newCapturesOnly && d.state === "failed")))
+      .sort((a, b) => a.created - b.created);
+    if (!queue.length) return;
+    const live = await api("me");
+    if (live.id !== me.id || live.namespace !== me.namespace) throw Error("Sign in with the original account to send these drafts.");
+    me.csrf = live.csrf;
+    for (const entry of queue) {
+      const d = await readDraft(entry.id);
+      if (!d || !["pending", "failed"].includes(d.state)) continue;
+      uploadingDraftId = d.id;
+      const state = document.querySelector(`[data-upload-state="${CSS.escape(d.id)}"]`);
+      if (state) state.textContent = "Sending to Stash…";
+      let result;
       try {
-        const live = await api("me");
-        if (live.id !== me.id)
-          throw Error(
-            "Account changed. Sign back in to the original account to send these drafts.",
-          );
-        const out = await api(
-          "items",
-          {
-            title: d.title,
-            photo: d.photo,
-            container_id: d.container_id,
-            quantity: d.quantity || null,
-          },
-          d.id,
-        );
-        d.state = "saved";
-        d.event = out.event;
-        await store("put", d);
+        // Keep this exact field order and the original operation ID for a
+        // legacy draft whose earlier server reply may have been lost.
+        const out = await api("items", {
+          title: d.title, photo: d.photo, container_id: d.container_id, quantity: d.quantity || null,
+        }, d.id);
+        if (!out?.event || !out?.record?.id) throw Error("No item confirmation received.");
+        result = {state: "saved", event: out.event, serverPhoto: out.record.photo, photo: "", error: ""};
       } catch (e) {
-        d.state = "failed";
-        d.error = e.message;
-        await store("put", d);
+        result = {state: "failed", error: e.status ? "Draft kept on this device. " + e.message :
+          "No save confirmation. Keep this draft on this device and retry."};
       }
-      await renderDrafts();
+      try {
+        await updateUpload(d.id, result);
+      } catch {
+        const message = result.state === "saved" ? "Saved in Stash. Retry to update the confirmation on this device." :
+          "The original draft is still on this device. Its upload status could not be updated.";
+        if (state) state.textContent = message;
+        throw Error(message);
+      }
+      if (state) state.textContent = result.state === "saved" ? "Saved in Stash" : result.error;
+      uploadingDraftId = null;
     }
-    if (navigator.onLine) {
+    await renderDrafts();
+    try {
       await refresh();
-      if (tab === "box" && !$("#box-contents .inline-editor form")) renderContents();
+    } catch (e) {
+      if (e.status !== 401) notice("The inventory could not refresh. Reopen this box to see its latest contents.", true);
+      return;
     }
+    if (tab === "box" && !$("#box-contents .inline-editor form")) renderContents();
   } catch (e) {
-    if (navigator.onLine) notice("Drafts retained. " + e.message, true);
+    if (e.status !== 401) notice("Drafts retained. " + e.message, true);
   } finally {
     sending = false;
-    if (flushRequested) flushDrafts();
+    uploadingDraftId = null;
+    if (flushRequested) flushDrafts({ newCapturesOnly: true });
   }
 }
 function renderContainers() {
@@ -707,14 +797,14 @@ async function settings() {
       }),
   );
   $("#clear-saved").onclick = async () => {
-    for (const d of await drafts())
+    for (const d of await draftSummaries())
       if (d.state === "saved") await store("delete", d.id);
     notice(
       "Saved local copies cleared. Server records and pending drafts remain.",
     );
   };
   $("#logout").onclick = guard(async () => {
-    const localDrafts = await drafts();
+    const localDrafts = await draftSummaries();
     const pending = localDrafts.filter((d) => d.state !== "saved");
     if (
       pending.length &&

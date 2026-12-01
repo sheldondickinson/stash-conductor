@@ -36,7 +36,7 @@ async function downloadPaper(url, fallback = "stash-box-labels.pdf") {
 }
 
 async function bulkBoxesPanel() {
-  const pending = (await drafts()).find((d) => d.id === bulkDraftKey());
+  const pending = await readDraft(bulkDraftKey());
   if (pending) {
     modal(`<h2>Resume box creation</h2><p>This device retained a request for ${pending.payload.count} boxes. It may already have reached Stash. Resume checks the same request and cannot create a second batch.</p><button id="bulk-resume" class="primary full">Resume the same request</button><button id="bulk-history" class="secondary full">View saved box batches</button><p id="form-error" role="alert"></p>`);
     $("#bulk-resume").onclick = guard(() => submitBoxBatch(pending));
