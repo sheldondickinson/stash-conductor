@@ -8,6 +8,8 @@ Open **Pack** to prepare tags, work through boxes, move them and print a manifes
 4. An assigned tag or box QR opens **Contents** and **Add an item**. Enter a few words or add a photo and press **Add item**. Repeat in the same box. Tap **Edit** or **Remove** beside an entry to correct it.
 5. In **Box details**, enter an optional title, choose or type a category and select **Moving** or **Long-term storage**. Save those details. **Location and packing notes** holds the longer description, photo, destination and existing packing fields.
 
+For a moving box, choose or type the room you are packing in. Its future room follows that choice until you set a different room. Switch back to matching the current room whenever you like. The moving label shows the future room, so someone carrying the box knows where to put it. Set a precise physical location separately if you also want to track a property, shelf or another box.
+
 The label shows the permanent code, random given name, current title and QR. After editing a title you can print an updated label. Every earlier QR still opens the same box. Never create another inventory box just to reprint or replace a tag.
 
 ## Places and moves

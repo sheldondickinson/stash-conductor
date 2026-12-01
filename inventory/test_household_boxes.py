@@ -4,6 +4,7 @@ import uuid
 from django.contrib.auth.models import User
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.loader import MigrationLoader
 from django.test import TestCase, TransactionTestCase
 
 from .box_names import NAMES
@@ -83,6 +84,112 @@ class HouseholdBoxTests(TestCase):
             "location",
         ):
             self.assertEqual(corrected[key], box[key])
+
+    def test_current_and_future_rooms_follow_pin_relink_and_undo(self):
+        box = self.post(
+            "containers", current_room="Kitchen", location="Top shelf"
+        ).json()["created"][0]["record"]
+        route = "containers/" + box["id"]
+        self.assertEqual(
+            (
+                box["current_room"],
+                box["future_room"],
+                box["future_room_override"],
+                box["follows_current_room"],
+            ),
+            ("Kitchen", "Kitchen", None, True),
+        )
+
+        changes = [
+            ({"current_room": "Study"}, ("Study", "Study", None, True)),
+            ({"future_room_override": "Study"}, ("Study", "Study", "Study", False)),
+            ({"current_room": "Hall"}, ("Hall", "Study", "Study", False)),
+            ({"designation": "storage"}, ("Hall", "Study", "Study", False)),
+            ({"future_room_override": None}, ("Hall", "Hall", None, True)),
+        ]
+        for patch, expected in changes:
+            response = self.post(route, revision=box["revision"], **patch)
+            self.assertEqual(response.status_code, 200, response.content)
+            box = response.json()["record"]
+            self.assertEqual(
+                (
+                    box["current_room"],
+                    box["future_room"],
+                    box["future_room_override"],
+                    box["follows_current_room"],
+                ),
+                expected,
+            )
+            self.assertEqual(box["location"], "Top shelf")
+        undone = self.post("undo/" + response.json()["event"]).json()["record"]
+        self.assertEqual(
+            (
+                undone["current_room"],
+                undone["future_room"],
+                undone["follows_current_room"],
+            ),
+            ("Hall", "Study", False),
+        )
+        self.assertEqual(
+            self.post(
+                route, revision=undone["revision"], current_room="Two\nlines"
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.post(route, revision=1, future_room_override="Other").status_code, 409
+        )
+        self.post("items", container_id=box["id"], title="Books")
+        for term in ("Hall", "Study"):
+            self.assertEqual(
+                len(self.client.get("/api/items", {"q": term}).json()["items"]), 1
+            )
+        manifest = self.client.get("/api/moving-manifest").json()["boxes"][0]
+        self.assertEqual(
+            (manifest["current_room"], manifest["future_room"]), ("Hall", "Study")
+        )
+        exported = self.client.get("/api/export").json()["containers"][0]
+        self.assertEqual(exported["future_room_override"], "Study")
+
+    def test_bulk_and_scanned_boxes_accept_rooms_and_previous_destination_payloads(
+        self,
+    ):
+        batch = self.post(
+            "box-batches",
+            request_id=str(uuid.uuid4()),
+            count=2,
+            current_room="Office",
+            future_room_override="Library",
+        ).json()
+        for box in batch["boxes"]:
+            self.assertEqual(
+                (box["current_room"], box["future_room"], box["follows_current_room"]),
+                ("Office", "Library", False),
+            )
+        tag = self.post("batches", count=1).json()["tags"][0]
+        assigned = self.post(
+            "tags/" + tag["token"], revision=1, create_box={"current_room": "Bedroom"}
+        )
+        box = Container.objects.get(pk=assigned.json()["tag"]["container_id"])
+        self.assertEqual(box.future_room, "Bedroom")
+        legacy = self.post(
+            "containers", current_room="Office", destination="Attic"
+        ).json()["created"][0]["record"]
+        self.assertEqual(
+            (
+                legacy["future_room"],
+                legacy["future_room_override"],
+                legacy["follows_current_room"],
+            ),
+            ("Attic", "Attic", False),
+        )
+        normalized = self.post(
+            "containers/" + legacy["id"], revision=1, future_room_override=""
+        ).json()["record"]
+        self.assertEqual(
+            (normalized["future_room"], normalized["follows_current_room"]),
+            ("Office", True),
+        )
 
     def test_large_historical_sequence_and_reserved_codes_still_allow_creation(self):
         from .models import BoxCode, BoxSequence
@@ -188,6 +295,46 @@ class HouseholdBoxTests(TestCase):
 
 
 class HouseholdBoxMigrationTests(TransactionTestCase):
+    def test_existing_original_seed_is_not_rerun_and_oversized_counter_is_repaired(
+        self,
+    ):
+        executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        start = [("inventory", "0004_boxcode_boxsequence_boxbatch_boxbatchmember")]
+        executor.migrate(start)
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
+        old = executor.loader.project_state(start).apps
+        Box = old.get_model("inventory", "Container")
+        Code = old.get_model("inventory", "BoxCode")
+        Sequence = old.get_model("inventory", "BoxSequence")
+        Sequence.objects.all().delete()
+        large_code = "B1234567890123456789"
+        box = Box.objects.create(code=large_code, name="Rupert")
+        Code.objects.create(code="B099")
+
+        # Run the actual historical seed using its original migration graph.
+        original = MigrationExecutor(connection)
+        original.loader = MigrationLoader(connection, replace_migrations=False)
+        original.migrate([("inventory", "0005_seed_box_allocator")])
+        self.assertEqual(Sequence.objects.get().next_number, int(large_code[1:]) + 1)
+        original.recorder.record_unapplied("inventory", "0005_bounded_box_allocator")
+
+        upgraded = MigrationExecutor(connection)
+        self.assertNotIn(
+            "0005_bounded_box_allocator",
+            [
+                step.name
+                for step, backward in upgraded.migration_plan(latest)
+                if not backward
+            ],
+        )
+        upgraded.migrate(latest)
+        self.assertEqual(Sequence.objects.get().next_number, 100)
+        self.assertEqual(
+            set(Code.objects.values_list("code", flat=True)), {"B099", large_code}
+        )
+        self.assertEqual(Container.objects.get(pk=box.pk).random_name, "Rupert")
+
     def test_existing_data_and_oversized_codes_survive_full_upgrade(self):
         migration = MigrationExecutor(connection)
         latest = migration.loader.graph.leaf_nodes()
@@ -204,7 +351,9 @@ class HouseholdBoxMigrationTests(TransactionTestCase):
             location=place,
         )
         custom = Box.objects.create(
-            code="B12345678901234567890123", name="Glass\nornaments"
+            code="B12345678901234567890123",
+            name="Glass\nornaments",
+            destination="Home office",
         )
         unnamed = Box.objects.create(code="MANUAL", name="")
         actor = old.get_model("auth", "User").objects.create(username="packer")
@@ -244,6 +393,18 @@ class HouseholdBoxMigrationTests(TransactionTestCase):
             (box.code, box.name, box.random_name, box.title, box.designation),
             (custom.code, "Glass\nornaments", "Nigel", "Glass ornaments", "moving"),
         )
+        self.assertEqual(
+            (
+                box.current_room,
+                box.future_room,
+                box.future_room_override,
+                box.follows_current_room,
+            ),
+            ("", "Home office", "Home office", False),
+        )
+        self.assertEqual(a.current_room, "")
+        self.assertEqual(a.future_room, "")
+        self.assertTrue(a.follows_current_room)
         self.assertEqual(box.item_set.get().pk, item.pk)
         self.assertEqual(box.boxbatchmember_set.get().batch_id, batch.pk)
         self.assertEqual(

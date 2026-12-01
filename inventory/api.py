@@ -187,6 +187,10 @@ def cdata(c):
         **{
             f: getattr(c, f)
             for f in (
+                "current_room",
+                "future_room",
+                "future_room_override",
+                "follows_current_room",
                 "destination",
                 "description",
                 "packing_state",
@@ -568,6 +572,9 @@ def undo(r, pk):
                 "random_name",
                 "code",
                 "item_count",
+                "future_room",
+                "future_room_override",
+                "follows_current_room",
             ):
                 setattr(obj, f, v)
     obj.revision += 1

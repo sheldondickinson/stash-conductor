@@ -41,7 +41,8 @@ Open **How to use Stash** in the app for a step-by-step phone guide.
 1. Open **Pack** to create one box or a batch. Each box gets a permanent code and a random given name. Add a short title such as “Kitchen utensils” when you know what is inside.
 2. Print Brother tape or A4 labels. Choose a copy count or use the default of three. Existing QR codes and assigned NFC stickers open the box.
 3. Add a short description or photo and tap **Add item**. Edit or remove entries in **Contents**. In **Box details**, set the category and choose **Moving** or **Long-term storage**.
-4. Use **Find** to search for the item or box. Filter by moving or storage. Open an item for take-out, return, move, corrections and history.
+4. Choose the current room. The future room follows it until you select a different room. Moving labels print that destination so boxes can go straight to the right room.
+5. Use **Find** to search for the item or box. Filter by moving or storage. Open an item for take-out, return, move, corrections and history.
 
 Count blank means unknown. A bag can remain one batch. “Not found here” retains its last tub while making uncertainty explicit. Moving a container changes its shared location, without rewriting its contents. Original images and history are retained when records are removed. There is no permanent-delete button.
 

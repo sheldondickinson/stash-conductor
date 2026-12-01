@@ -125,7 +125,8 @@ async function boxEditor(id = null, tag = null) {
         packing_state: "empty",
         physical_location_id:
           localStorage.getItem("stash-place:" + me.namespace) || "",
-        destination: "",
+        current_room: "",
+        future_room_override: null,
         description: "",
       };
   const draftKey = "box:" + (id || tag?.token || "new") + ":" + me.namespace;
@@ -134,11 +135,11 @@ async function boxEditor(id = null, tag = null) {
   let key = saved?.operation_id || crypto.randomUUID();
   let submittedPayload = saved?.submitted_payload || null;
   modal(
-    `<p class="eyebrow">${tag ? "Prepared tag " + esc(tag.code) : "Packing"}</p><h2>${id ? esc(boxLabel(current)) : "New box"}</h2>${saved ? '<p role="status">Recovered a local draft. It has not been synchronised.</p>' : ""}<form id="box-form"><label>Title (optional)<input name="title" value="${esc(c.title ?? (saved?.value.name || ""))}" placeholder="e.g. Kitchen utensils" maxlength="160"></label>${categoryField(c.category, "editor-categories")}${designationSelect("editor-designation", c.designation || "moving")}<details><summary>Location, photos and packing notes</summary>${!id ? `<label>Custom box code (optional)<input name="code" value="${esc(c.code)}" maxlength="24"></label>` : ""}<label>Whole box contents<textarea name="description">${esc(c.description)}</textarea></label><label>Photo<input id="packing-photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></label><div id="packing-photo-preview">${c.photo?.startsWith("data:") ? `<img class="preview" src="${c.photo}" alt="Draft box photo">` : current.photo ? `<img class="preview" src="${thumb(current.photo)}" alt="Box photo">` : ""}</div><label>Location note<input name="location" maxlength="300" value="${esc(c.location)}"></label><label>Current physical location<select name="physical_location_id">${options(places, c.physical_location_id, "Not set")}</select></label><label>Inside another box<select name="parent_id">${options(
+    `<p class="eyebrow">${tag ? "Prepared tag " + esc(tag.code) : "Packing"}</p><h2>${id ? esc(boxLabel(current)) : "New box"}</h2>${saved ? '<p role="status">Recovered a local draft. It has not been synchronised.</p>' : ""}<form id="box-form"><label>Title (optional)<input name="title" value="${esc(c.title ?? (saved?.value.name || ""))}" placeholder="e.g. Kitchen utensils" maxlength="160"></label>${categoryField(c.category, "editor-categories")}${designationSelect("editor-designation", c.designation || "moving")}${roomFields(c, "editor-rooms")}<details><summary>Location, photos and packing notes</summary>${!id ? `<label>Custom box code (optional)<input name="code" value="${esc(c.code)}" maxlength="24"></label>` : ""}<label>Whole box contents<textarea name="description">${esc(c.description)}</textarea></label><label>Photo<input id="packing-photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></label><div id="packing-photo-preview">${c.photo?.startsWith("data:") ? `<img class="preview" src="${c.photo}" alt="Draft box photo">` : current.photo ? `<img class="preview" src="${thumb(current.photo)}" alt="Box photo">` : ""}</div><label>Location note<input name="location" maxlength="300" value="${esc(c.location)}"></label><label>Current physical location<select name="physical_location_id">${options(places, c.physical_location_id, "Not set")}</select></label><label>Inside another box<select name="parent_id">${options(
       tubs.filter((b) => b.id !== id).map((b) => ({id: b.id, name: boxLabel(b)})),
       c.parent_id,
       "No parent box",
-    )}</select></label><label>Intended destination room<input name="destination" value="${esc(c.destination)}"></label><label>Packing state<select name="packing_state">${Object.entries(
+    )}</select></label><label>Packing state<select name="packing_state">${Object.entries(
       packingNames,
     )
       .map(
@@ -149,6 +150,7 @@ async function boxEditor(id = null, tag = null) {
         "",
       )}</select></label><div class="actions">${["fragile", "heavy", "priority"].map((f) => `<label class="check"><input type="checkbox" name="${f}" ${c[f] ? "checked" : ""}>${f === "priority" ? "Priority unpacking" : f[0].toUpperCase() + f.slice(1)}</label>`).join("")}</div><label>Keywords<input name="keywords" value="${esc(c.keywords)}"></label><label>Storage notes<textarea name="storage_notes">${esc(c.storage_notes)}</textarea></label><label>Review date, optional<input name="review_date" type="date" value="${esc(c.review_date)}"></label></details><p id="box-draft-status" role="status">Draft saves on this device as you type.</p><button id="box-save" class="primary full">Save box</button><p id="form-error" role="alert"></p></form>${id ? '<div class="actions"><button id="box-paper">Download A4 labels</button><button id="box-label">Brother label</button><button id="box-tags" class="secondary">Tags</button><button id="box-history" class="secondary">History</button></div>' : ""}`,
   );
+  const readRooms = bindRoomFields($("#editor-rooms"));
   let photoData = c.photo?.startsWith("data:") ? c.photo : "";
   const value = () => {
     const v = Object.fromEntries(new FormData($("#box-form")));
@@ -158,7 +160,7 @@ async function boxEditor(id = null, tag = null) {
       v[f] = $("#box-form").elements[f].checked;
     v.revision = c.revision;
     if (photoData) v.photo = photoData;
-    return v;
+    return { ...v, ...readRooms() };
   };
   let writes = Promise.resolve();
   const retain = () => {
@@ -834,7 +836,7 @@ async function manifestPanel() {
   const filter = designationFilter ? "?designation=" + designationFilter : "";
   const data = await api("moving-manifest" + filter);
   modal(
-    `<div class="manifest"><h2>Stash moving manifest</h2><div class="no-print">${designationSelect("manifest-designation", designationFilter, true)}</div><p>Generated ${esc(new Date().toLocaleString())}. Keep a protected copy for an outage.</p><div class="actions no-print"><button id="manifest-print">Print manifest</button><a href="/api/moving-manifest?format=csv&designation=${encodeURIComponent(designationFilter)}">Download CSV</a><button id="manifest-json">Download JSON</button></div>${data.boxes.map((c) => `<article><h3>${esc(boxLabel(c))} · ${esc(designationNames[c.designation])} ${c.priority ? "· PRIORITY" : ""}</h3><p>${esc(c.location)} → ${esc(c.destination)} · ${esc(c.state)}</p><p>${esc(c.description)}</p><p>${esc(c.contents)}</p></article>`).join("") || "<p>No boxes yet.</p>"}</div>`,
+    `<div class="manifest"><h2>Stash moving manifest</h2><div class="no-print">${designationSelect("manifest-designation", designationFilter, true)}</div><p>Generated ${esc(new Date().toLocaleString())}. Keep a protected copy for an outage.</p><div class="actions no-print"><button id="manifest-print">Print manifest</button><a href="/api/moving-manifest?format=csv&designation=${encodeURIComponent(designationFilter)}">Download CSV</a><button id="manifest-json">Download JSON</button></div>${data.boxes.map((c) => `<article><h3>${esc(boxLabel(c))} · ${esc(designationNames[c.designation])} ${c.priority ? "· PRIORITY" : ""}</h3>${roomSummary(c)}<p>${esc(c.location)} · ${esc(c.state)}</p><p>${esc(c.description)}</p><p>${esc(c.contents)}</p></article>`).join("") || "<p>No boxes yet.</p>"}</div>`,
   );
   $("#manifest-designation").onchange = guard(async (e) => { designationFilter = e.target.value; await manifestPanel(); });
   $("#manifest-print").onclick = () => window.print();

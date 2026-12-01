@@ -4,6 +4,7 @@ import re
 
 from django.db import connection
 
+from .box_code_numbers import BOX_NUMBER_LIMIT, next_box_number
 from .models import BoxCode, BoxSequence, Container
 
 
@@ -12,20 +13,11 @@ def next_number():
     codes = Container.objects.values_list("code", flat=True).union(
         BoxCode.objects.values_list("code", flat=True)
     )
-    numbers = {int(c[1:]) for c in codes if re.fullmatch(r"B\d+", c)}
     saved = (
         BoxSequence.objects.filter(pk=1).values_list("next_number", flat=True).first()
         or 1
     )
-    # Releases before 0006 could seed a valid SQLite integer beyond the allocation range.
-    limit = 10**18
-    candidate = max(
-        saved if saved < limit else 1,
-        max((n for n in numbers if n < limit), default=0) + 1,
-    )
-    if candidate >= limit:
-        candidate = next(n for n in range(1, limit) if n not in numbers)
-    return candidate
+    return next_box_number(codes, saved)
 
 
 def reserve_code(explicit=""):
@@ -38,7 +30,7 @@ def reserve_code(explicit=""):
     code = text(explicit, 24).upper() or f"B{seq.next_number:03d}"
     if not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,23}", code):
         raise Problem("Use a short code with letters and numbers")
-    if re.fullmatch(r"B\d+", code) and int(code[1:]) >= 10**18:
+    if re.fullmatch(r"B\d+", code) and int(code[1:]) >= BOX_NUMBER_LIMIT:
         raise Problem("That box number is too large")
     if (
         Container.objects.filter(code=code).exists()

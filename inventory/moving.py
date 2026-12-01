@@ -68,6 +68,25 @@ def designation(value):
     return value
 
 
+def room_name(value):
+    room = text(value, 160)
+    if len(room.splitlines()) > 1:
+        raise Problem("Use a single line for the room")
+    return room
+
+
+def room_fields(payload):
+    fields = {}
+    if "current_room" in payload:
+        fields["current_room"] = room_name(payload["current_room"])
+    if "future_room_override" in payload:
+        value = payload["future_room_override"]
+        fields["destination"] = room_name("" if value is None else value)
+    elif "destination" in payload:
+        fields["destination"] = text(payload["destination"], 160)
+    return fields
+
+
 def apply_box(c, p):
     if "random_name" in p and p["random_name"] != c.random_name:
         raise Problem("The random name stays with this box")
@@ -80,8 +99,9 @@ def apply_box(c, p):
         c.title = title
     if "designation" in p:
         c.designation = designation(p["designation"])
+    for field, value in room_fields(p).items():
+        setattr(c, field, value)
     for field, limit in [
-        ("destination", 160),
         ("description", 10000),
         ("category", 160),
         ("keywords", 500),
@@ -373,7 +393,10 @@ def manifest(r):
                 "category": c.category,
                 "designation": c.designation,
                 "location": whereabouts(c),
+                "current_room": c.current_room,
+                "future_room": c.future_room,
                 "destination": c.destination,
+                "follows_current_room": c.follows_current_room,
                 "state": c.packing_state,
                 "priority": c.priority,
                 "description": c.description,
@@ -395,7 +418,10 @@ def manifest(r):
                 "category",
                 "designation",
                 "location",
+                "current_room",
+                "future_room",
                 "destination",
+                "follows_current_room",
                 "state",
                 "priority",
                 "description",

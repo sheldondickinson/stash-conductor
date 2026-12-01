@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from .api import Problem, api, owner, revision, text
 from .models import Container, Printer, PrintJob, Tag
 from .moving import tdata
+from .paper_labels import box_label
 
 HEIGHTS = {18: 112, 24: 128}
 CUTS = ("single-full", "single-half", "batch-half")
@@ -30,27 +31,30 @@ def definition(ref, title=False):
         return {
             "ref": ref,
             "code": "TEST",
-            "title": "Stash test label",
+            "random_name": "Mabel",
+            "title": "Sample box",
+            "room": "Kitchen",
             "url": settings.ORIGIN + "/",
         }
     kind, code = ref.split(":", 1)
     if kind == "tag":
-        t = Tag.objects.get(token=code)
+        t = Tag.objects.select_related("container").get(token=code)
         if t.state != "active":
             raise Problem("Retired or lost tags cannot be printed")
+        box = (
+            box_label(t.container)
+            if t.container
+            else {"random_name": "", "title": "", "room": ""}
+        )
         return {
+            **box,
             "ref": ref,
             "code": t.code,
-            "random_name": t.container.random_name if t.container else "",
-            "title": t.container.title if t.container else "",
-            "box_code": t.container.code if t.container else "",
+            "box_code": box.get("code", ""),
             "url": tdata(t)["url"],
         }
     if kind == "box":
-        c = Container.objects.get(pk=code)
-        from .paper_labels import box_label
-
-        return box_label(c)
+        return box_label(Container.objects.get(pk=code))
     raise Problem("Choose a box or tag")
 
 
@@ -103,13 +107,21 @@ def label_image(label, tape=24):
     # Snapshots created before boxes had titles stored the display name in title.
     if "random_name" not in label:
         name, title = title, ""
-    line(name or label["code"], 7, 32, 18)
-    if title:
-        line(title, h // 2 - 9, 24, 16)
+    room = label.get("room", "")
     code = label["code"]
     if label.get("box_code"):
         code += " · " + label["box_code"]
-    line(code if name or title else "Stash Conductor", h - 26, 19, 13)
+    if title and room:
+        line(name or label["code"], 4, 27, 18)
+        line(title, h // 4 + 5, 21, 16)
+        line("Room: " + room, h // 2 + 5, 21, 16)
+        line(code, h - 22, 17, 13)
+    else:
+        line(name or label["code"], 7, 32, 18)
+        caption = "Room: " + room if room else title
+        if caption:
+            line(caption, h // 2 - 9, 24, 16)
+        line(code if name or caption else "Stash Conductor", h - 26, 19, 13)
     # Remove unused trailing tape without scaling the text or QR. Keep the
     # complete QR square, including its four module quiet zone, and a small
     # clear edge after the rightmost printed text. Preview, export and queued

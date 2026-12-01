@@ -5,6 +5,7 @@ import secrets
 
 from django.db import migrations, models
 
+from inventory.box_code_numbers import BOX_NUMBER_LIMIT, next_box_number
 from inventory.box_name_catalogue import NAMES
 
 
@@ -55,6 +56,23 @@ def backfill(apps, schema_editor):
     )
 
 
+def repair_sequence(apps, schema_editor):
+    db = schema_editor.connection.alias
+    Sequence = apps.get_model("inventory", "BoxSequence")
+    oversized = Sequence.objects.using(db).filter(
+        pk=1, next_number__gte=BOX_NUMBER_LIMIT
+    )
+    if oversized.exists():
+        Code = apps.get_model("inventory", "BoxCode")
+        Container = apps.get_model("inventory", "Container")
+        codes = (
+            Code.objects.using(db)
+            .values_list("code", flat=True)
+            .union(Container.objects.using(db).values_list("code", flat=True))
+        )
+        oversized.update(next_number=next_box_number(codes))
+
+
 class Migration(migrations.Migration):
     dependencies = [("inventory", "0005_seed_box_allocator")]
     operations = [
@@ -79,4 +97,5 @@ class Migration(migrations.Migration):
             ),
         ),
         migrations.RunPython(backfill, migrations.RunPython.noop),
+        migrations.RunPython(repair_sequence, migrations.RunPython.noop),
     ]

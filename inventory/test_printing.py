@@ -100,6 +100,68 @@ class HouseholdPrintTests(TestCase):
             self.client.get("/api/box-labels.pdf?codes=B007&copies=-1").status_code, 400
         )
 
+    def test_room_follows_current_or_override_only_on_moving_labels(self):
+        tag = Tag.objects.create(
+            code="TAG7",
+            container=self.box,
+            batch=TagBatch.objects.create(name="sample"),
+        )
+        box_ref = f"box:{self.box.pk}"
+        tag_ref = f"tag:{tag.token}"
+        for designation, current, override, expected in (
+            ("moving", "Kitchen", "", "Kitchen"),
+            ("moving", "Kitchen", "Pantry", "Pantry"),
+            ("storage", "Kitchen", "Pantry", ""),
+            ("moving", "", "", ""),
+        ):
+            with self.subTest(
+                designation=designation, current=current, override=override
+            ):
+                Container.objects.filter(pk=self.box.pk).update(
+                    designation=designation, current_room=current, destination=override
+                )
+                for ref in (box_ref, tag_ref):
+                    label = definition(ref)
+                    self.assertEqual(label["room"], expected)
+                    preview = self.client.get("/api/label-preview", {"ref": ref})
+                    self.assertEqual(preview.content, png(label, 24))
+                    if ref == box_ref:
+                        self.assertEqual(
+                            self.client.get("/api/label/B007").content, preview.content
+                        )
+                    for tape in (18, 24):
+                        raster = png(label, tape)
+                        self.assertEqual(
+                            raster != png({**label, "room": ""}, tape), bool(expected)
+                        )
+                        self.assertEqual(
+                            [
+                                d.text
+                                for d in zxingcpp.read_barcodes(
+                                    Image.open(io.BytesIO(raster))
+                                )
+                            ],
+                            [label["url"]],
+                        )
+                queued = self.post("", {"refs": [box_ref, tag_ref], "copies": 1}).json()
+                self.assertEqual(
+                    [label["room"] for label in queued["labels"]], [expected, expected]
+                )
+                sheet = self.client.get("/api/box-labels.pdf?codes=B007")
+                words = [
+                    x.strip()
+                    for x in PdfReader(io.BytesIO(sheet.content))
+                    .pages[0]
+                    .extract_text()
+                    .splitlines()
+                ]
+                self.assertEqual(
+                    [line for line in words if line.startswith("Room: ")],
+                    ["Room: " + expected] * 3 if expected else [],
+                )
+                for word in ("Mabel", "B007", "Kitchen utensils"):
+                    self.assertEqual(words.count(word), 3)
+
     def test_current_reprint_resolves_legacy_snapshot_and_preserves_original(self):
         snapshot = {
             "code": "B007",
@@ -112,11 +174,13 @@ class HouseholdPrintTests(TestCase):
             409,
         )
         PrintJob.objects.filter(pk=j.pk).update(state="outcome_unknown")
+        Container.objects.filter(pk=self.box.pk).update(current_room="Pantry")
         key = str(uuid.uuid4())
         payload = {"action": "reprint", "confirm": True, "copies": 2}
         repeated = self.post(f"/{j.pk}", payload, key).json()
         self.assertEqual(self.post(f"/{j.pk}", payload, key).json(), repeated)
         self.assertEqual(repeated["labels"], [definition(f"box:{self.box.pk}")] * 2)
+        self.assertEqual(repeated["labels"][0]["room"], "Pantry")
         j.refresh_from_db()
         self.assertEqual(j.labels, [snapshot, snapshot])
         self.assertEqual(j.state, "outcome_unknown")

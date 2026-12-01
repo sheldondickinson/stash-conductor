@@ -13,6 +13,7 @@ from .api import Problem, api, cdata, event, revision, text
 from .box_allocation import create_box, next_number
 from .box_names import NameAllocator
 from .models import BoxBatch, BoxBatchMember, Container
+from .moving import room_fields
 from .paper_labels import render_pdf
 
 MAX_BOXES = 240
@@ -101,7 +102,7 @@ def batches(r, pk=None):
         raise Problem("Box numbers are allocated by Stash")
     defaults = {
         "physical_location_id": p.get("physical_location_id") or None,
-        "destination": text(p.get("destination", ""), 160),
+        **room_fields(p),
         "packing_state": "empty",
         "designation": p.get("designation", "moving"),
     }

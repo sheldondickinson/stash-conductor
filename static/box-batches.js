@@ -18,7 +18,7 @@ function paperTotals(count, copies) {
 function paperDiagram(boxes, copies = 3) {
   return `<div class="paper-preview" aria-label="First A4 sheet. Four columns and six rows.">${Array.from({ length: 24 }, (_, index) => {
     const box = boxes[Math.floor(index / copies)];
-    return box ? `<div class="paper-cell"><strong>${esc(boxName(box))}</strong><b>${esc(box.title)}</b><b>${esc(box.code)}</b><span class="paper-qr" aria-hidden="true">QR</span></div>` : '<div></div>';
+    return box ? `<div class="paper-cell"><strong>${esc(boxName(box))}</strong><b>${esc(box.title)}</b><b>${esc(box.code)}</b>${box.designation === "moving" && box.future_room ? `<b>Room: ${esc(box.future_room)}</b>` : ""}<span class="paper-qr" aria-hidden="true">QR</span></div>` : '<div></div>';
   }).join("")}</div><p class="muted">First sheet preview. The downloaded PDF contains the scannable QR codes.</p>`;
 }
 async function downloadPaper(url, fallback = "stash-box-labels.pdf") {
@@ -45,7 +45,8 @@ async function bulkBoxesPanel() {
   }
   places = (await api("locations")).locations;
   let proposal, previewVersion = 0;
-  modal(`<h2>Create boxes in bulk</h2><p>Create up to 240 boxes at once. Choose how many copies to print for each box.</p><form id="box-bulk-form"><label>Box quantity<select id="bulk-quantity"><option value="12">12 boxes</option><option value="24">24 boxes</option><option value="36">36 boxes</option><option value="custom">Custom quantity</option></select></label><label id="bulk-custom-label" hidden>Custom box quantity<input id="bulk-custom" type="number" min="1" max="240" value="1"></label>${copiesInput("bulk-copies")}<details id="bulk-defaults"><summary>Batch name and shared defaults, optional</summary>${designationSelect("bulk-designation", "moving")}<label>Batch name, optional<input id="bulk-name" maxlength="160" placeholder="Moving week one"></label><label>Shared current physical location, optional<select id="bulk-place">${options(places, "", "Not set")}</select></label><label>Intended destination room, optional<input id="bulk-destination" maxlength="160"></label></details><p id="bulk-summary" role="status">Loading the preview…</p><button id="bulk-create" class="primary full" disabled>Create 12 boxes and download labels</button><p>Stash assigns the final names and codes when you create the boxes.</p><div id="bulk-preview"></div><details><summary>Add optional titles</summary><div id="bulk-names"></div></details><p>${paperInstructions}</p><p id="form-error" role="alert"></p></form>`);
+  modal(`<h2>Create boxes in bulk</h2><p>Create up to 240 boxes at once. Choose how many copies to print for each box.</p><form id="box-bulk-form"><label>Box quantity<select id="bulk-quantity"><option value="12">12 boxes</option><option value="24">24 boxes</option><option value="36">36 boxes</option><option value="custom">Custom quantity</option></select></label><label id="bulk-custom-label" hidden>Custom box quantity<input id="bulk-custom" type="number" min="1" max="240" value="1"></label>${copiesInput("bulk-copies")}<details id="bulk-defaults"><summary>Batch name and shared defaults, optional</summary>${designationSelect("bulk-designation", "moving")}<label>Batch name, optional<input id="bulk-name" maxlength="160" placeholder="Moving week one"></label><label>Shared current physical location, optional<select id="bulk-place">${options(places, "", "Not set")}</select></label>${roomFields({}, "bulk-rooms")}</details><p id="bulk-summary" role="status">Loading the preview…</p><button id="bulk-create" class="primary full" disabled>Create 12 boxes and download labels</button><p>Stash assigns the final names and codes when you create the boxes.</p><div id="bulk-preview"></div><details><summary>Add optional titles</summary><div id="bulk-names"></div></details><p>${paperInstructions}</p><p id="form-error" role="alert"></p></form>`);
+  const readRooms = bindRoomFields($("#bulk-rooms"));
   const count = () => Number($("#bulk-quantity").value === "custom" ? $("#bulk-custom").value : $("#bulk-quantity").value);
   const summary = () => {
     const n = count();
@@ -58,7 +59,9 @@ async function bulkBoxesPanel() {
     const copies = copiesValue("#bulk-copies");
     $("#bulk-summary").textContent = paperTotals(n, copies);
     if (proposal?.count === n) {
-      const shown = proposal.boxes.map((box, index) => ({ ...box,
+      const rooms = readRooms();
+      const shown = proposal.boxes.map((box, index) => ({ ...box, designation: $("#bulk-designation").value,
+        current_room: rooms.current_room, future_room: rooms.future_room_override || rooms.current_room,
         title: document.querySelector(`[data-box-title="${index}"]`)?.value.trim() || "" }));
       $("#bulk-preview").innerHTML = paperDiagram(shown, copies);
     }
@@ -84,7 +87,8 @@ async function bulkBoxesPanel() {
   $("#bulk-custom").oninput = guard(preview);
   $("#bulk-copies").oninput = summary;
   $("#bulk-place").onchange = summary;
-  $("#bulk-destination").oninput = summary;
+  $("#bulk-rooms").oninput = summary;
+  $("#bulk-designation").onchange = summary;
   $("#box-bulk-form").onsubmit = guard(async (event) => {
     event.preventDefault();
     if (bulkBusy || !proposal || proposal.count !== count()) return;
@@ -96,7 +100,7 @@ async function bulkBoxesPanel() {
     const pending = { id: bulkDraftKey(), namespace: me.namespace, kind: "box-batch", state: "pending",
       created: Date.now(), copies: copiesValue("#bulk-copies"),
       payload: { request_id: requestId, count: proposal.count, name: $("#bulk-name").value.trim(),
-        physical_location_id: $("#bulk-place").value || null, destination: $("#bulk-destination").value.trim(),
+        physical_location_id: $("#bulk-place").value || null, ...readRooms(),
         designation: $("#bulk-designation").value, proposed_names: proposal.boxes.map(boxName), titles } };
     // Save before the first network write. A response loss retains this exact payload and ID.
     bulkBusy = true;

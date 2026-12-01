@@ -22,6 +22,53 @@ function categoryField(value, listId = "category-options") {
   return `<label>Category<input name="category" maxlength="160" list="${listId}" value="${esc(value)}" placeholder="Choose or type a category"></label>
     <datalist id="${listId}">${[...values].sort().map((v) => `<option value="${esc(v)}"></option>`).join("")}</datalist>`;
 }
+function roomFields(box, id) {
+  const rooms = new Set(["Bedroom", "Dining room", "Garage", "Kitchen", "Laundry", "Living room", "Office",
+    ...tubs.flatMap((c) => [c.current_room, c.future_room]).filter(Boolean)]);
+  const current = box.current_room || "";
+  // Unsubmitted drafts from the original room field may carry only destination.
+  const override = Object.hasOwn(box, "future_room_override") ? box.future_room_override : box.destination;
+  return `<fieldset id="${id}" class="room-fields" data-follows="${!override}"><legend>Rooms</legend>
+    <label>Current room<input name="current_room" maxlength="160" list="${id}-rooms" placeholder="Choose or type a room" value="${esc(current)}"></label>
+    <label>Future room<input data-future-room maxlength="160" list="${id}-rooms" value="${esc(override || current)}" aria-describedby="${id}-hint"></label>
+    <datalist id="${id}-rooms">${[...rooms].sort().map((room) => `<option value="${esc(room)}"></option>`).join("")}</datalist>
+    <div class="room-follow"><small id="${id}-hint" role="status"></small>
+    <button type="button" class="link" data-follow-room>Use current room</button></div></fieldset>`;
+}
+function bindRoomFields(group) {
+  const current = group.querySelector('[name="current_room"]');
+  const future = group.querySelector("[data-future-room]");
+  const reset = group.querySelector("[data-follow-room]");
+  const hint = group.querySelector("[role=status]");
+  let follows = group.dataset.follows === "true";
+  const showMode = () => {
+    hint.textContent = follows ? "Future room follows the current room." : "Future room is set separately.";
+    reset.hidden = follows;
+  };
+  current.addEventListener("input", () => { if (follows) future.value = current.value; });
+  future.addEventListener("input", () => {
+    if (follows) { follows = false; showMode(); }
+  });
+  const relink = () => {
+    follows = true;
+    future.value = current.value;
+    showMode();
+    group.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  future.addEventListener("blur", () => { if (!future.value.trim()) relink(); });
+  reset.onclick = () => { relink(); future.focus(); };
+  showMode();
+  return () => ({
+    current_room: current.value.trim(),
+    future_room_override: follows ? null : future.value.trim() || null,
+  });
+}
+function roomSummary(box) {
+  if (!box.current_room && !box.future_room) return "";
+  const equal = box.current_room && box.current_room === box.future_room;
+  return `<p class="location">${equal ? "Current and future room · " + esc(box.current_room) :
+    [box.current_room && "Current room · " + esc(box.current_room), box.future_room && "Future room · " + esc(box.future_room)].filter(Boolean).join("<br>")}</p>`;
+}
 function boxCard(box, selectable = false) {
   const flags = [box.fragile && "Fragile", box.heavy && "Heavy", box.priority && "Priority"].filter(Boolean);
   return `<article class="card household-card">
@@ -29,7 +76,7 @@ function boxCard(box, selectable = false) {
     <h3><a href="/c/${encodeURIComponent(box.code)}">${esc(boxName(box))}</a></h3>
     <p class="box-title">${esc(box.title || "No title yet")}</p>
     <p class="box-classification"><strong>${designationNames[box.designation]}</strong><span>Category · ${esc(box.category || "Unsorted")}</span></p>
-    <p class="location">${esc(box.effective_location || box.location || "Location not set")}${box.destination ? " → " + esc(box.destination) : ""}</p>
+    ${roomSummary(box)}${box.effective_location || box.location ? `<p class="location">Location · ${esc(box.effective_location || box.location)}</p>` : ""}
     ${flags.length ? `<small>${flags.join(" · ")}</small>` : ""}
     ${selectable ? `<label class="check"><input type="checkbox" data-box-select="${box.id}" ${boxSelection.has(box.id) ? "checked" : ""}> Select ${esc(box.code)}</label>` : ""}
   </article>`;
@@ -52,7 +99,7 @@ async function renderBox() {
     <section class="box-meta" id="box-details" tabindex="-1"><h2>Box details</h2><form id="quick-box-form">
       <label>Title<input name="title" maxlength="160" value="${esc(box.title)}" placeholder="e.g. Kitchen utensils"></label>
       ${categoryField(box.category)}${designationSelect("designation", box.designation)}
-      <button class="secondary">Save box details</button><p id="quick-box-status" role="status"></p></form>
+      ${roomFields(box, "quick-rooms")}<button type="submit" class="secondary">Save box details</button><p id="quick-box-status" role="status"></p></form>
       <div class="actions"><button id="box-more" class="secondary">Location and packing notes</button>
       <button id="box-brother" class="secondary">Brother labels</button><button id="box-a4" class="secondary">A4 labels</button>
       <button id="box-tag-list" class="secondary">Tags</button><button id="box-changes" class="secondary">Box history</button></div>
@@ -61,15 +108,16 @@ async function renderBox() {
   renderContents();
   let revision = box.revision;
   const form = $("#quick-box-form");
+  const readRooms = bindRoomFields($("#quick-rooms"));
   form.onsubmit = guard(async (event) => {
     event.preventDefault();
     const status = $("#quick-box-status");
-    const button = form.querySelector("button");
+    const button = form.querySelector('button[type="submit"]');
     if (button.disabled) return;
     button.disabled = true;
     try {
       const payload = Object.fromEntries(new FormData(form));
-      const { record } = await api("containers/" + box.id, { ...payload, revision });
+      const { record } = await api("containers/" + box.id, { ...payload, ...readRooms(), revision });
       revision = record.revision;
       tubs = tubs.map((c) => c.id === box.id ? record : c);
       if (!form.isConnected) return;
@@ -101,7 +149,7 @@ function updateBoxHeading(box) {
   heading.innerHTML = `<p class="box-card-head"><span class="eyebrow">Box ${esc(box.code)}</span><a class="box-details-link" href="#box-details">Edit box details</a></p><h1>${esc(boxName(box))}</h1>
     ${box.title ? `<p class="box-title">${esc(box.title)}</p>` : ""}
     <p class="box-classification"><strong>${designationNames[box.designation]}</strong><span>Category · ${esc(box.category || "Unsorted")}</span><span id="box-count" class="contents-count">${countLabel(box.item_count)}</span></p>
-    ${box.effective_location || box.location ? `<p class="location">${esc(box.effective_location || box.location)}</p>` : ""}`;
+    ${roomSummary(box)}${box.effective_location || box.location ? `<p class="location">Location · ${esc(box.effective_location || box.location)}</p>` : ""}`;
 }
 function renderContents() {
   const list = $("#box-contents");
@@ -160,10 +208,10 @@ function renderContents() {
 function renderHouseholdHelp() {
   $("#view").innerHTML = `<article class="household-guide"><h1>How to use Stash</h1>
     <ol><li><h2>Create and label a box</h2><p>In <a href="/packing">Pack</a>, choose <strong>New box</strong> for one box or <strong>Create boxes in bulk</strong> for a batch. Stash gives each box a name and a code. Stick a label where you can see it when boxes are stacked.</p>
-    <p>Open the box and choose <strong>Brother labels</strong> or <strong>A4 labels</strong>. Choose how many copies you want. Print paper labels at actual size. If a Brother job shows an uncertain result, check the printer before requesting another copy.</p></li>
+    <p>Open the box and choose <strong>Brother labels</strong> or <strong>A4 labels</strong>. Moving-box labels show the future room when one is set. Choose how many copies you want. Print paper labels at actual size. If a Brother job shows an uncertain result, check the printer before requesting another copy.</p></li>
     <li><h2>Open the box</h2><p>Point your phone camera at the QR code and tap the link. A linked NFC sticker opens the same box. You can also tap <strong>Scan</strong> in Stash and type the code on the label.</p></li>
     <li><h2>Pack an item</h2><p>Under <strong>Add an item</strong>, type a few words you would search for later, such as “blue mixing bowl”. Add a photo if that helps, then tap <strong>Add item</strong>. The box stays open for the next item. Check <strong>Contents</strong> to see what has been saved.</p></li>
     <li><h2>Correct the contents</h2><p>Next to an item, tap <strong>Edit</strong> to change its description or photo. Tap <strong>Remove</strong> if the record was added by mistake. If you take an item out to use it, tap its name and choose <strong>Take out</strong> to keep track of it.</p></li>
-    <li><h2>Choose where the box belongs</h2><p>Under <strong>Box details</strong>, add a short title and choose or type a category. Choose <strong>Moving</strong> for boxes going to your next home, or <strong>Long-term storage</strong> for boxes you plan to keep packed. Tap <strong>Save box details</strong>. You can change these choices later.</p></li>
+    <li><h2>Choose where the box belongs</h2><p>Under <strong>Box details</strong>, add a short title and choose or type a category. Choose <strong>Moving</strong> for boxes going to your next home, or <strong>Long-term storage</strong> for boxes you plan to keep packed. Choose or type a <strong>Current room</strong>. The <strong>Future room</strong> follows it. If the box will go elsewhere, type that room under Future room. Tap <strong>Use current room</strong> to link them again. Tap <strong>Save box details</strong>.</p></li>
     <li><h2>Find what you packed</h2><p>Tap <strong>Find</strong> and search for the item, box name, title or room. Use <strong>Show boxes</strong> to narrow results to moving or storage. Open the result to check its location or see the box contents.</p></li></ol><a href="/packing">Open packing</a></article>`;
 }

@@ -47,6 +47,8 @@ class Container(models.Model):
         "Location", null=True, blank=True, on_delete=models.PROTECT
     )
     parent = models.ForeignKey("self", null=True, blank=True, on_delete=models.PROTECT)
+    current_room = models.CharField(max_length=160, blank=True)
+    # The original destination column already records an explicitly chosen room.
     destination = models.CharField(max_length=160, blank=True)
     description = models.TextField(blank=True)
     packing_state = models.CharField(max_length=24, default="empty")
@@ -57,6 +59,18 @@ class Container(models.Model):
     keywords = models.CharField(max_length=500, blank=True)
     storage_notes = models.TextField(blank=True)
     review_date = models.DateField(null=True, blank=True)
+
+    @property
+    def future_room_override(self):
+        return self.destination or None
+
+    @property
+    def future_room(self):
+        return self.destination or self.current_room
+
+    @property
+    def follows_current_room(self):
+        return not self.destination
 
 
 class Location(models.Model):

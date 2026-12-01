@@ -37,6 +37,7 @@ def box_label(box):
         "code": box.code,
         "random_name": box.random_name,
         "title": box.title,
+        "room": box.future_room if box.designation == "moving" else "",
         "ref": "box:" + str(box.pk),
         "url": settings.ORIGIN + "/c/" + box.code,
     }
@@ -117,13 +118,27 @@ def render_pdf(boxes, title="Stash box labels", sample=False, copies=3):
             )
             pdf.setFont("StashLabelBold", size)
             pdf.drawCentredString(x + CELL_W / 2, y + CELL_H - 9 * mm, code)
+            two_captions = bool(label["title"] and label["room"])
             pdf.saveState()
-            pdf.translate(x + (CELL_W - QR_SIZE) / 2, y + 7.5 * mm)
+            pdf.translate(
+                x + (CELL_W - QR_SIZE) / 2, y + (9.5 if two_captions else 7.5) * mm
+            )
             pdf.doForm(label["form"])
             pdf.restoreState()
-            caption, size = fit_text(label["title"], font, 10, CELL_W - 5 * mm, 8)
-            pdf.setFont(font, size)
-            pdf.drawCentredString(x + CELL_W / 2, y + 3 * mm, caption)
+            if label["title"]:
+                caption, size = fit_text(label["title"], font, 10, CELL_W - 5 * mm, 8)
+                pdf.setFont(font, size)
+                pdf.drawCentredString(
+                    x + CELL_W / 2, y + (6 if two_captions else 3) * mm, caption
+                )
+            if label["room"]:
+                room, size = fit_text(
+                    "Room: " + label["room"], "StashLabelBold", 9.5, CELL_W - 5 * mm, 8
+                )
+                pdf.setFont("StashLabelBold", size)
+                pdf.drawCentredString(
+                    x + CELL_W / 2, y + (2 if two_captions else 3) * mm, room
+                )
         pdf.showPage()
     pdf.save()
     return output.getvalue()

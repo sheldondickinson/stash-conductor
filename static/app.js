@@ -194,7 +194,7 @@ function renderFind() {
     const terms = query.toLocaleLowerCase().split(/\s+/);
     const boxes = tubs.filter((c) => (!designationFilter || c.designation === designationFilter) &&
       terms.every((term) => [c.code, boxName(c), c.title, c.category, c.description, c.effective_location,
-        c.location, c.destination, ...(c.tag_codes || [])].join(" ").toLocaleLowerCase().includes(term)));
+        c.location, c.current_room, c.future_room, ...(c.tag_codes || [])].join(" ").toLocaleLowerCase().includes(term)));
     const params = new URLSearchParams({q: query, designation: designationFilter});
     const matching = (query || designationFilter) ? (await api("items?" + params)).items : items;
     if (version !== current || !input.isConnected || input.value.trim() !== query) return;

@@ -233,3 +233,20 @@ dialog {
   font-size: var(--c313-type-support);
 }
 #notice button.link { color: var(--c313-color-on-accent); }
+.room-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--c313-space-8) var(--c313-space-16);
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: var(--c313-space-8) 0;
+  padding: var(--c313-space-12);
+  border: 1px solid var(--line);
+  border-radius: var(--c313-radius-control);
+}
+.room-fields legend { padding-inline: var(--c313-space-4); font-weight: var(--c313-weight-strong); }
+.room-fields label { margin: 0; }
+.room-follow { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: var(--c313-space-8); }
+@media (max-width: 550px) {
+  .room-fields { grid-template-columns: minmax(0, 1fr); }
+}

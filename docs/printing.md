@@ -1,6 +1,6 @@
 # Brother PT-P750W printing
 
-Open a box, choose **Brother labels**, check the preview and choose how many copies to print. Stash starts with three. It prints the permanent given name, the current title, the readable code and the existing QR destination. A label for an assigned tag also shows its tag and box codes. A title printed on tape or ordinary paper is readable by anyone handling the box.
+Open a box, choose **Brother labels**, check the preview and choose how many copies to print. Stash starts with three. It prints the permanent given name, the current title, the readable code and the existing QR destination. Moving boxes and their assigned tags show the effective future room when one is set, for example **Room: Kitchen**. The effective room follows the current room until you choose a different future room. Storage labels omit the room. A label for an assigned tag also shows its tag and box codes. A title printed on tape or ordinary paper is readable by anyone handling the box.
 
 ## Printer and tape
 
@@ -12,7 +12,7 @@ The worker sends 180 dpi rasters to the PT-P750W over private Wi-Fi with raw TCP
 
 Run `python manage.py print_worker` with the same data volume as the web service. The normal Compose stack starts this worker. The worker and web process need access to the mounted configuration. Give Stash exclusive use of this printer during a job. The job API accepts label references and quantities. The model, network destination and bridge executable come from operator configuration.
 
-Use standard 18 or 24 mm laminated TZe tape rated for automatic cutting. The selected width must match the cassette. The model has a 128-dot head. The renderer uses 112 dots on 18 mm tape and 128 dots on 24 mm tape. QR codes use integer modules with four modules of surrounding clear space. The length follows the text up to approximately 80 mm including nominal margins. Long titles shrink to a readable limit and then show an ellipsis. Stash crops trailing white space. The cutter can add its own physical lead. PNG preview and exported SVG use the same raster. Print SVG at actual size or import the PNG at 180 dpi in P-touch Editor.
+Use standard 18 or 24 mm laminated TZe tape rated for automatic cutting. The selected width must match the cassette. The model has a 128-dot head. The renderer uses 112 dots on 18 mm tape and 128 dots on 24 mm tape. QR codes use integer modules with four modules of surrounding clear space. The length follows the text up to approximately 80 mm including nominal margins. Long titles and room names shrink to a readable limit and then show an ellipsis. Stash crops trailing white space. The cutter can add its own physical lead. PNG preview and exported SVG use the same raster. Print SVG at actual size or import the PNG at 180 dpi in P-touch Editor.
 
 **Chain with half cuts, final full cut** groups a job in one stream. For multiple copies on supported tape it sets auto cut and half cut, sends intermediate page commands, then a final feed and cut. A one-copy job ends with a full cut. The two explicit individual cut settings remain available. Migration 0007 changes the untouched default to the chain setting. Check **Printer and queue → Cut option** if you previously saved another preference. Do not use this path for special stock requiring manual cutting. Jobs hold up to 50 physical labels and 1–20 copies per selection. The UI splits larger selections into jobs. Each job ends its own strip. A station's optional verification label remains one per verified sticker. [Brother cutter options](https://support.brother.com/g/b/sp/faqend.aspx?c=us&faqid=faqp00100033_000&lang=en&prod=p750weus).
 
@@ -28,7 +28,7 @@ Use standard 18 or 24 mm laminated TZe tape rated for automatic cutting. The sel
 | Failed | The job stopped before sending print data. Check power, cassette, configuration and the reported reason. |
 | Held or cancelled | Older queued work requires deliberate resume. Cancelled work will not be sent. |
 
-The queue refreshes every two seconds while open. **I checked all labels** records the operator's physical inspection. **Reprint deliberately** takes a fresh snapshot of the same boxes or tags using their current titles and assignment. The previous job retains its original outcome. The worker never automatically repeats a physical send. Lost HTTP responses and repeated station callbacks reuse their original request identity.
+The queue refreshes every two seconds while open. **I checked all labels** records the operator's physical inspection. **Reprint deliberately** takes a fresh snapshot of the same boxes or tags using their current titles, rooms and assignment. The previous job retains its original outcome. The worker never automatically repeats a physical send. Lost HTTP responses and repeated station callbacks reuse their original request identity.
 
 ## Why completion can remain unknown
 
@@ -44,4 +44,4 @@ The database keeps a small private record of each cleared job with its idempoten
 
 ## Physical acceptance
 
-Use the usual preview and submit one three-copy TEST job on compatible laminated tape. Check two intermediate half cuts and one final full cut, count all labels and scan each QR on the intended phone. Compare that physical evidence with the displayed outcome and the technical counters. A subsequent one-copy test can verify a full end cut. Exercise 18 mm tape when available. A prepared raster, a readable screen preview or a successful network transmission cannot verify these physical results. [A4 paper labels](paper-labels.md).
+Use the usual preview and submit one three-copy TEST job on compatible laminated tape. The synthetic sample reads **Mabel**, **Sample box**, **Room: Kitchen** and **TEST**. Its QR opens the application home page. Check two intermediate half cuts and one final full cut, count all labels and scan each QR on the intended phone. Compare that physical evidence with the displayed outcome and the technical counters. A subsequent one-copy test can verify a full end cut. Exercise 18 mm tape when available. A prepared raster, a readable screen preview or a successful network transmission cannot verify these physical results. [A4 paper labels](paper-labels.md).
